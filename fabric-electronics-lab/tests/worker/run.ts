@@ -163,12 +163,10 @@ async function writeMarkdown() {
       ' companion manifest. The manifest captured the fixture dimensions, polygon, H1 mounting hole, coordinate origin, and the unavailable model diagnostic. CI also verified the eight successful job rows and the hashed failure row for a ruleset outside the snapshot.');
   }
   if (typeof qualification.error === 'string') {
-    lines.push('', 'The supporting receipt records the first failed assertion.', '', '> ' + qualification.error.split('
-')[0]);
+    lines.push('', 'The supporting receipt records the first failed assertion.', '', '> ' + qualification.error.split('\n')[0]);
   }
   lines.push('', '[KiCad 10 CLI reference](https://docs.kicad.org/10.0/en/cli/cli.html) · [Ubuntu Bubblewrap reference](https://manpages.ubuntu.com/manpages/jammy/man1/bwrap.1.html)', '');
-  await writeFile(join(evidence, '04_headless_worker.md'), lines.join('
-'));
+  await writeFile(join(evidence, '04_headless_worker.md'), lines.join('\n'));
 }
 
 try {

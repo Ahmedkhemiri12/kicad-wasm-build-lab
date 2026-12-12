@@ -290,7 +290,8 @@ test('E2 PostgreSQL and S3 durable backend, strict archive and RBAC, backup and 
     collect('explicit wipe before restore', { lostSchema: absent.rows[0].missing, absentObjects: backupObjects.size,
       dumpSha256, pgDump: hostVersion });
 
-    await externalDb('pg_restore', ['--exit-on-error', '--single-transaction', '--no-owner', '--no-privileges', dump], database);
+    await externalDb('pg_restore', ['--dbname', decodeURIComponent(database.pathname.slice(1)),
+      '--exit-on-error', '--single-transaction', '--no-owner', '--no-privileges', dump], database);
     restoredS3 = makeS3();
     const restoredStore = new S3ObjectStore(restoredS3, bucket, prefix);
     for (const key of backupObjects.keys()) {
@@ -335,7 +336,7 @@ test('E2 PostgreSQL and S3 durable backend, strict archive and RBAC, backup and 
     const lines = [
       '# Gate E2 durable project backend and RBAC', '',
       '**Backend assertions ' + report.status + '.** The browser reopen receipt covers the restored snapshot separately.', '',
-      ...note.map(({ case: label, proof }) => '- ' + label + ' — ' + JSON.stringify(proof)), '',
+      ...note.map(({ case: label, proof }) => '- ' + label + ' â€” ' + JSON.stringify(proof)), '',
     ];
     await writeFile(join(receiptRoot, '02_backend_security.md'), lines.join('\n'));
   }
