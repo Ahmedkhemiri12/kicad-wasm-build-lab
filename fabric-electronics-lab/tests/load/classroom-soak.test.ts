@@ -14,6 +14,7 @@ import { Pool } from 'pg';
 import { writeUpdate } from 'y-protocols/sync';
 import * as Y from 'yjs';
 import { JwtAuthority, sha256, type ManifestFile, type Snapshot } from '../../src/control/index.js';
+import { itemPosition } from '../gateway/browser.js';
 import { loadClientCodec, openClient, position, translated, type Actor, type LoadClient, type Viewport } from './clients.js';
 
 const board = 'gate-c.kicad_pcb';

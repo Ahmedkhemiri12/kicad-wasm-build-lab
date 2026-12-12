@@ -13,6 +13,7 @@ import { FileObjectStore, sha256, withProjectLock, type Snapshot } from '../../s
 import { loadPinnedCodec } from '../../src/gateway/native-codec.js';
 // @ts-expect-error The same-origin server is a JavaScript module.
 import { makeShellService } from '../../src/shell/server.mjs';
+import { deterministicJson } from '../../src/worker/formats.js';
 import { mcadManifestSchema } from '../../src/worker/geometry-contract.js';
 import { endpointSlots } from '../gateway/browser.js';
 
@@ -56,7 +57,11 @@ function assertHeaders(headers: Record<string, string>) {
   assert.match(csp, /(?:^|; )default-src 'self'(?:;|$)/);
   assert.match(csp, /(?:^|; )connect-src 'self' wss:\/\/127\.0\.0\.1:4173(?:;|$)/);
   assert.match(csp, /(?:^|; )frame-ancestors 'self'(?:;|$)/);
-  assert.doesNotMatch(csp, /'unsafe-eval'|'unsafe-inline'[^;]*script-src|https?:\/\/[^; ]+/);
+  assert.match(csp, /(?:^|; )script-src-attr 'none'(?:;|$)/);
+  const script = csp.split(';').map(rule => rule.trim()).find(rule => rule.startsWith('script-src '));
+  assert(script);
+  assert.doesNotMatch(script, /'unsafe-inline'|'unsafe-eval'/);
+  assert.doesNotMatch(csp, /https?:\/\/[^; ]+/);
   return csp;
 }
 
@@ -261,13 +266,14 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
   const browsers: Browser[] = [];
   const clients: Client[] = [];
   let lab: Awaited<ReturnType<typeof makeShellService>> | undefined;
+  let projectId: string | undefined;
   const result = {
     status: 'fail', failure: null as string | null, network: { denied: [] as {owner: string; kind: string; url: string}[],
       violations: [] as {owner: string; directive: string; blocked: string}[] },
     snapshots: [] as Snapshot[], edits: [] as ({ author: string; observer: string } & Awaited<ReturnType<typeof nativeMove>>)[],
     verifiedArtifacts: {} as Record<string, { bytes: number; sha256: string }>, jobs: [] as Job[],
     browsers: [] as Omit<Client, 'context' | 'page'>[], audit: [] as unknown[], annotation: null as unknown,
-    follow: null as unknown,
+    follow: null as unknown, failedWorkers: [] as unknown[],
   };
   try {
     await pool.query('CREATE SCHEMA ' + schema);
@@ -285,6 +291,7 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
     }));
     const [student, tutor] = identities as [typeof identities[number], typeof identities[number]];
     const project = await control.service.createProject(student.principal, projectName, 'classroom');
+    projectId = project.id;
     const baseline = await withProjectLock(pool, project.id, async db => {
       await control.service.assignRole(db, project, student.principal, tutor.name, 'tutor');
       const files = await Promise.all([samples.Schematic.filename, samples.PCB.filename, 'worker-fixture.kicad_pro']
@@ -309,6 +316,13 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
     };
     const [a, b] = await Promise.all([launch(chromium, student.name, student.token), launch(firefox, tutor.name, tutor.token)]);
     const button = (client: Client, name: string) => client.page.getByRole('button', { name, exact: true });
+    for (const section of ['Schematic', 'PCB', 'BOM & Parts', 'Revisions & Diff', 'Verify & Export']) {
+      await button(a, section).waitFor();
+    }
+    await a.page.getByRole('button', { name: 'Collapse review drawer' }).click();
+    await a.page.getByRole('complementary', { name: 'Review and exports' }).waitFor({ state: 'hidden' });
+    await button(a, 'Review').click();
+    await a.page.getByRole('complementary', { name: 'Review and exports' }).waitFor();
     const avatars = (client: Client, name: string) => client.page.locator('[aria-label="Live collaborators"] [title="' + name + '"]');
     const expectDrive = async (client: Client, enabled: boolean) => {
       await client.page.waitForFunction(expected => {
@@ -384,6 +398,7 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
     assert.equal(replied.annotation.snapshot_id, rev1.id);
     await b.page.getByText(reply, { exact: true }).waitFor();
     result.annotation = { pin: annotation, reply: replied.annotation };
+    await b.page.screenshot({ path: join(evidence, 'shell-pinned-review.png') });
 
     await action(b.page, button(b, 'Request Drive'), classroom + '/request');
     await action(a.page, button(a, 'Grant Drive'), classroom + '/grant');
@@ -413,7 +428,8 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
       const receipt = await store.get(job.receiptSha256);
       assert.equal(sha256(receipt), job.receiptSha256);
       await writeFile(join(evidence, 'shell-' + kind + '-worker-receipt.json'), receipt);
-      assert(job.files.length > 0 && /^[a-f0-9]{64}$/.test(job.outputSha256));
+      assert(job.files.length > 0);
+      assert.equal(sha256(deterministicJson(job.files)), job.outputSha256);
       for (const file of job.files) {
         const payload = await store.get(file.sha256);
         assert.equal(payload.length, file.bytes);
@@ -489,6 +505,12 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
     const nativeFiles = unzipSync(await download(a.page.getByRole('link', { name: 'Native KiCad archive' }), 'shell-native-revision.zip'));
     assert.deepEqual(Object.keys(nativeFiles).sort(), rev2.manifest.map(file => file.path).sort());
     for (const file of rev2.manifest) assert.equal(sha256(nativeFiles[file.path]!), file.sha256);
+    const latest = a.page.getByRole('complementary', { name: 'Review and exports' })
+      .locator('section').filter({ has: a.page.getByRole('heading', { name: 'Latest checks' }) });
+    await latest.getByText('ERC', { exact: true }).waitFor();
+    await latest.getByText('DRC', { exact: true }).waitFor();
+    await latest.getByText('DFM', { exact: true }).waitFor();
+    assert.equal(await latest.getByText('Pending', { exact: true }).count(), 0);
     await a.page.screenshot({ path: join(evidence, 'shell-verified-exports.png') });
 
     const { rows } = await pool.query<{ actor: string; kind: string; details: { snapshotId?: string } }>(
@@ -503,7 +525,7 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
     for (const client of clients) {
       for (const tool of Object.values(samples)) {
         const room = [tenantId, project.id, tool.filename].join(':');
-        assert(client.sockets.some(wire => wire.rooms.includes(room) && wire.incoming > 1 && wire.outgoing > 1),
+        assert(client.sockets.some(wire => wire.rooms.includes(room) && wire.incoming > 1 && wire.outgoing > 1 && !wire.errors.length),
           client.name + ' has no measured Hocuspocus socket traffic for ' + tool.filename);
       }
       assert.deepEqual(client.pageErrors, [], client.name + ' emitted an uncaught page exception');
@@ -514,6 +536,12 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
     result.status = 'pass';
   } catch (error) {
     result.failure = error instanceof Error ? error.stack ?? error.message : String(error);
+    if (projectId) {
+      const failures = await pool.query(
+        'SELECT j.kind,j.receipt_sha256,j.receipt FROM verification_jobs j JOIN project_snapshots s ON s.id=j.snapshot_id ' +
+        "WHERE s.project_id=$1 AND j.status='failed' ORDER BY j.created_at", [projectId]).catch(() => undefined);
+      result.failedWorkers = failures?.rows ?? [];
+    }
     throw error;
   } finally {
     result.browsers = clients.map(({ context: _context, page: _page, ...browserReceipt }) => browserReceipt);
