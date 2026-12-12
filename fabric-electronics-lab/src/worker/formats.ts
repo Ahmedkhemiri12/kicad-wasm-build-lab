@@ -44,6 +44,10 @@ export function canonicalFabricationFile(name: string, raw: Buffer): Buffer {
   }
   if (!name.endsWith('.gbr') && !name.endsWith('.drl')) return raw;
   return Buffer.from(raw.toString('utf8')
+    // KiCad writes both a file attribute and an unconditional plotter timestamp.
+    .replace(/^(G04 Created by KiCad \([^\r\n]*\) date )\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?=\*)/gm,
+      (_, prefix: string) => prefix + '2000-01-01 00:00:00')
+    .replace(/^(G04 #@! TF\.CreationDate,)[^*\r\n]+/gm, (_, prefix: string) => prefix + fixedTime)
     .replace(/(^%TF\.CreationDate,)[^*\r\n]+/gm, '$1' + fixedTime)
     .replace(/^(; #@! TF\.CreationDate,)[^\r\n]+/gm, '$1' + fixedTime)
     .replace(/^(; DRILL file KiCad [^\r\n]+ date )[^\r\n]+/gm, '$1' + fixedTime));

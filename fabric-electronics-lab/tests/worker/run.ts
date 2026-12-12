@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { unzipSync } from 'fflate';
-import { Pool } from 'pg';
+import { Pool, type QueryResult } from 'pg';
 import { FileObjectStore, migrate, ProjectService, withProjectLock } from '../../src/control/index.js';
 import type { Principal } from '../../src/control/index.js';
 import { hashBytes } from '../../src/worker/formats.js';
@@ -92,6 +92,7 @@ async function assertJobContents(kind: JobKind, files: Map<string, Buffer>) {
       const copper = files.get('worker-fixture-F_Cu.gbr')!.toString();
       const outline = files.get('worker-fixture-Edge_Cuts.gbr')!.toString();
       assert.match(copper, /%ADD[^%]+%/);
+      assert.match(copper, /^G04 Created by KiCad \([^\r\n]*\) date 2000-01-01 00:00:00\*\r?$/m);
       assert.match(copper, /X-?\d+Y-?\d+D0[13]\*/);
       assert.match(outline, /X-?\d+Y-?\d+D01\*/);
       const drill = [...files.entries()].find(([name]) => name.endsWith('-NPTH.drl'))?.[1];
@@ -204,17 +205,35 @@ try {
     await delay(1100);
     const second = await worker.run(input);
     assert.notEqual(first.jobId, second.jobId);
-    assert.deepEqual(first.files, second.files, kind + ' artifact list or hash changed on repeat');
-    assert.equal(first.outputSha256, second.outputSha256, kind + ' output digest changed');
-    assert.notEqual(first.receiptSha256, second.receiptSha256, kind + ' receipt must identify its actual run');
     for (const receipt of [first, second]) {
-      const rows = await pool.query('SELECT status,receipt_sha256,output_sha256 FROM verification_jobs WHERE id=$1', [receipt.jobId]);
+      const rows: QueryResult<{ status: string; receipt_sha256: string; output_sha256: string }> = await pool.query('SELECT status,receipt_sha256,output_sha256 FROM verification_jobs WHERE id=$1', [receipt.jobId]);
       assert.deepEqual(rows.rows, [{ status: 'succeeded', receipt_sha256: receipt.receiptSha256,
         output_sha256: receipt.outputSha256 }]);
       const rawReceipt = await store.get(receipt.receiptSha256);
       assert.equal(hashBytes(rawReceipt), receipt.receiptSha256);
       await writeFile(join(evidence, kind + '-' + receipt.jobId + '-receipt.json'), rawReceipt);
     }
+    if (first.outputSha256 !== second.outputSha256) {
+      const differences = [];
+      const repeated = new Map(second.files.map(file => [file.name, file]));
+      for (const file of first.files) {
+        const peer = repeated.get(file.name);
+        if (!peer || file.sha256 === peer.sha256 || file.name.endsWith('.zip')) continue;
+        const before = (await store.get(file.sha256)).toString('utf8').split('\n');
+        const after = (await store.get(peer.sha256)).toString('utf8').split('\n');
+        const lines = [];
+        for (let index = 0; index < Math.max(before.length, after.length) && lines.length < 8; index++) {
+          if (before[index] !== after[index]) {
+            lines.push({ line: index + 1, first: before[index]?.slice(0, 500), second: after[index]?.slice(0, 500) });
+          }
+        }
+        differences.push({ name: file.name, lines });
+      }
+      await json(kind + '-repeat-differences.json', differences);
+    }
+    assert.deepEqual(first.files, second.files, kind + ' artifact list or hash changed on repeat');
+    assert.equal(first.outputSha256, second.outputSha256, kind + ' output digest changed');
+    assert.notEqual(first.receiptSha256, second.receiptSha256, kind + ' receipt must identify its actual run');
     const contents = new Map<string, Buffer>();
     const location = join(evidence, kind);
     await mkdir(location);
