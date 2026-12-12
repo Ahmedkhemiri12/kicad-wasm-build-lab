@@ -11,7 +11,7 @@ import { makeBrowser, openEditor } from './editor.mjs';
 const env = process.env;
 assert.equal(env.GITHUB_ACTIONS, 'true');
 assert.equal(env.RUNNER_ENVIRONMENT, 'github-hosted');
-const proof = { status: 'FAIL', files: [], editors: [] };
+const proof = { status: 'FAIL', files: [], editors: [], external: [] };
 let pool;
 let s3;
 let host;
@@ -89,8 +89,9 @@ try {
   const { snapshot } = await nativeSnapshot.json();
   assert.equal(snapshot.manifestSha256, checkpoint.manifestSha256);
   assert.deepEqual(snapshot.manifest, checkpoint.manifest);
-  await browser.context.addCookies([{ name: '__Host-e2session', value: checkpoint.token, url: origin,
+  const useSession = client => client.context.addCookies([{ name: '__Host-e2session', value: checkpoint.token, url: origin,
     secure: true, httpOnly: true, sameSite: 'Strict' }]);
+  await useSession(browser);
 
   const observed = [];
   for (const file of snapshot.manifest) {
@@ -105,6 +106,10 @@ try {
   proof.manifestSha256 = checkpoint.manifestSha256;
   proof.snapshotId = checkpoint.snapshotId;
   proof.backend = checkpoint.objectDriver;
+  assert.deepEqual(browser.external, []);
+  await browser.browser.close();
+  browser = undefined;
+
   const cases = [
     { extension: '.kicad_pcb', id: 'a1111111-1111-4111-8111-111111111111', position: '50800000,50800000' },
     { extension: '.kicad_sch', id: 'a2222222-2222-4222-8222-222222222223', position: '1270000,952500' },
@@ -112,22 +117,35 @@ try {
   for (const fixture of cases) {
     const file = observed.find(file => file.path.endsWith(fixture.extension));
     assert(file);
-    const [, native] = await Promise.all([
-      browser.page.waitForResponse(response => new URL(response.url()).pathname === base + '/files/' + encodeURIComponent(file.path)),
+    // A previous editor can prefetch sibling documents in the same context.
+    // Use a clean browser context for each editor and check its actual GET body.
+    browser = await makeBrowser('chromium');
+    await useSession(browser);
+    const [download, native] = await Promise.all([
+      browser.page.waitForResponse(response => response.request().method() === 'GET' &&
+        new URL(response.url()).pathname === base + '/files/' + encodeURIComponent(file.path)),
       openEditor(browser.page, file.path, fixture.id, '?collab=0', 'restored'),
     ]);
     assert.equal(native.position, fixture.position);
+    assert.equal(download.status(), 200);
+    const served = await download.body();
+    assert.equal(served.length, file.bytes);
+    assert.equal(sha256(served), file.sha256);
     await browser.page.screenshot({ path: path.join(env.E2E4_EVIDENCE, 'restored-' + file.path + '.png') });
-    proof.editors.push({ file: file.path, ...native });
+    proof.editors.push({ file: file.path, nativeGetSha256: sha256(served), ...native });
+    proof.external.push(...browser.external);
+    assert.deepEqual(browser.external, []);
+    await browser.browser.close();
+    browser = undefined;
   }
-  assert.deepEqual(browser.external, []);
+  assert.deepEqual(proof.external, []);
   proof.status = 'PASS';
 } catch (error) {
   proof.failure = String(error.stack ?? error);
   process.exitCode = 1;
 } finally {
   if (browser) {
-    proof.external = browser.external;
+    proof.external.push(...browser.external);
     proof.console = browser.errors.slice(-18);
     await browser.browser.close();
   }
