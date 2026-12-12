@@ -28,6 +28,7 @@ export interface FixedConnection {
 export interface FixedEscape {
   pin: FixedConnection['from'];
   at: Point;
+  retryOnly?: boolean;
 }
 interface Block {
   x: number;
@@ -36,12 +37,19 @@ interface Block {
   halfWidth?: number;
   halfHeight?: number;
 }
+interface EscapeReceipt {
+  pin: string;
+  at: Point;
+  accepted: boolean;
+  blockedBy?: 'via' | 'trace';
+  cleanup?: 'connected' | 'unused-via-removed' | 'unused-stub-and-via-removed';
+}
 interface RouteResult {
   tracks: Track[];
   vias: Via[];
   incomplete: { net: number; pin: string }[];
   fixedConnections: { from: string; to: string; accepted: boolean; blockedSegment?: number }[];
-  fixedEscapes: { pin: string; at: Point; accepted: boolean; blockedBy?: 'via' | 'trace' }[];
+  fixedEscapes: EscapeReceipt[];
 }
 type Position = { cell: number; priority: number };
 const grid = 0.18;
@@ -156,6 +164,7 @@ class Router {
   private readonly visited: Uint32Array;
   private readonly signalEscapes = new Map<PadSite, number>();
   private readonly fixedGroups = new Map<PadSite, Set<PadSite>>();
+  private readonly fixedSignalCopper: { pad: PadSite; trace: Track; via: Via; receipt: EscapeReceipt }[] = [];
   private generation = 0;
   readonly missedSites = new Set<PadSite>();
   readonly result: RouteResult = { tracks: [], vias: [], incomplete: [], fixedConnections: [], fixedEscapes: [] };
@@ -367,12 +376,14 @@ class Router {
     if (this.viaCenters[xy] === net) return;
     this.viaCenters[xy] = net;
     const at = this.boardPoint(index);
-    this.result.vias.push({ at, net });
+    const via = { at, net };
+    this.result.vias.push(via);
     for (const layer of [0, 1]) this.occupyEdges(at, at, layer, net, viaTrackSpacing);
     this.forBounds(at, at, viaSpacing, (x, y) => {
       if (sq(x * grid - at[0]) + sq(y * grid - at[1]) < sq(viaSpacing))
         this.viaSpacingGrid[this.cell(x, y, 0)] = 1;
     });
+    return via;
   }
 
   private trackAvailable(a: Point, b: Point, layer: number, net: number) {
@@ -420,8 +431,10 @@ class Router {
 
   private addTrack(a: Point, b: Point, layer: number, net: number) {
     if (a[0] === b[0] && a[1] === b[1]) return;
-    this.result.tracks.push({ a, b, layer: layer ? 'B.Cu' : 'F.Cu', net, width: trackWidth });
+    const track: Track = { a, b, layer: layer ? 'B.Cu' : 'F.Cu', net, width: trackWidth };
+    this.result.tracks.push(track);
     this.occupyTrack(a, b, layer, net);
+    return track;
   }
 
   private record(path: number[], from: Point, to: Point, net: number) {
@@ -516,11 +529,52 @@ class Router {
     const landing = this.cell(x, y, 0);
     const at = this.boardPoint(landing);
     const blocked = !this.canDropVia(x, y, pad.net) ? 'via' : !this.trackAvailable(origin, at, 0, pad.net) ? 'trace' : undefined;
-    this.result.fixedEscapes.push({ pin: escape.pin.join('.'), at, accepted: blocked === undefined, blockedBy: blocked });
+    const receipt: EscapeReceipt = { pin: escape.pin.join('.'), at, accepted: blocked === undefined, blockedBy: blocked };
+    this.result.fixedEscapes.push(receipt);
     if (blocked) return;
-    this.addTrack(origin, at, 0, pad.net);
-    this.occupyVia(landing, pad.net);
+    const trace = this.addTrack(origin, at, 0, pad.net);
+    const via = this.occupyVia(landing, pad.net);
+    if (trace && via) this.fixedSignalCopper.push({ pad, trace, via, receipt });
     this.signalEscapes.set(pad, landing);
+  }
+
+  removeUnusedFixedEscapes() {
+    const viaTouches = (via: Via, track: Track) => via.net === track.net &&
+      pointSegment(via.at, track.a, track.b) < sq(viaRadius + track.width / 2);
+    for (const { pad, trace, via, receipt } of this.fixedSignalCopper) {
+      // These explicit signal guides never connect to the power planes.
+      // A landing with a same-net back trace is part of the finished route.
+      if (this.result.tracks.some(track => track.layer === 'B.Cu' && viaTouches(via, track))) {
+        receipt.cleanup = 'connected';
+        continue;
+      }
+      this.result.vias.splice(this.result.vias.indexOf(via), 1);
+      receipt.cleanup = 'unused-via-removed';
+
+      // Treat the remaining same-net front copper as a graph. A touching
+      // branch can survive the spur removal only if it still reaches the pad.
+      const front = this.result.tracks.filter(other => other !== trace && other.layer === 'F.Cu' && other.net === trace.net);
+      const touching = (first: Track, second: Track) =>
+        segmentSpacing(first.a, first.b, second.a, second.b, (first.width + second.width) / 2);
+      const pending = front.filter(track => pointSegment(point(pad), track.a, track.b) < sq(track.width / 2));
+      const reachable = new Set(pending);
+      for (let cursor = 0; cursor < pending.length; cursor++) {
+        for (const other of front) {
+          if (reachable.has(other) || !touching(pending[cursor], other)) continue;
+          reachable.add(other);
+          pending.push(other);
+        }
+      }
+      const uncoupledTrace = front.some(other => touching(trace, other) && !reachable.has(other));
+      const uncoupledVia = this.result.vias.some(other => viaTouches(other, trace) &&
+        !pending.some(connected => viaTouches(other, connected)));
+      const touchesOtherPad = this.sites.some(other => other !== pad && other.net === pad.net &&
+        insideEnvelope(trace.a, trace.b, other.x, other.y, other.halfWidth + trace.width / 2,
+          other.halfHeight + trace.width / 2));
+      if (uncoupledTrace || uncoupledVia || touchesOtherPad) continue;
+      this.result.tracks.splice(this.result.tracks.indexOf(trace), 1);
+      receipt.cleanup = 'unused-stub-and-via-removed';
+    }
   }
 
   private contact(pad: PadSite, cell: number) {
@@ -629,7 +683,7 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
     retryNets?: ReadonlySet<number>;
     signalEscapes?: readonly PadSite[];
     guides?: boolean;
-    fixedEscapes?: boolean;
+    fixedEscapes?: 'primary' | 'all';
     nearestPairs?: boolean;
   }
   const candidates: {
@@ -642,11 +696,16 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
     const { taps = new Set<PadSite>(), retryNets = new Set<number>(), signalEscapes = [] } = options;
     const router = new Router(width, height, keepouts, pads);
     if (options.guides) for (const connection of fixedConnections) router.addFixedConnection(connection);
-    if (options.fixedEscapes) for (const escape of fixedEscapes) router.addFixedEscape(escape);
+    if (options.fixedEscapes) {
+      for (const escape of fixedEscapes) {
+        if (!escape.retryOnly || options.fixedEscapes === 'all') router.addFixedEscape(escape);
+      }
+    }
     const planeStubs = new Set([...taps].filter(site => site.net === groundPlaneNet && router.tapGroundPlane(site)));
     for (const site of signalEscapes) router.escapeSignal(site);
     for (const [net, sites] of ordered) router.connect(sites.filter(site => !planeStubs.has(site)), net,
       retryNets.has(net) ? 8 : 4, options.nearestPairs && retryNets.has(net));
+    router.removeUnusedFixedEscapes();
     const { result, missedSites } = router;
     candidates.push({ name, incomplete: result.incomplete, fixedConnections: result.fixedConnections,
       fixedEscapes: result.fixedEscapes });
@@ -707,7 +766,12 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
   }
   if (fixedEscapes.length && best.result.incomplete.length) {
     const guided = attempt('winning-order-guides-with-fixed-escapes', unguided.ordered,
-      { ...unguided.originalOptions, guides: true, fixedEscapes: true });
+      { ...unguided.originalOptions, guides: true, fixedEscapes: 'primary' });
+    if (guided.result.incomplete.length < best.result.incomplete.length) best = guided;
+  }
+  if (fixedEscapes.some(escape => escape.retryOnly) && best.result.incomplete.length) {
+    const guided = attempt('winning-order-guides-with-targeted-escapes', unguided.ordered,
+      { ...unguided.originalOptions, guides: true, fixedEscapes: 'all' });
     if (guided.result.incomplete.length < best.result.incomplete.length) best = guided;
   }
   return { ...best.result, selectedCandidate: best.name, candidates };
