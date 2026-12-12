@@ -32,6 +32,20 @@ type Presence = {
 };
 type Follow = { follow(target: FollowTarget): void; following(): FollowTarget | null; destroy(): void };
 
+// Match the pinned browser provider's classroom transport behavior.
+class ClassroomPresenceProvider extends HocuspocusProvider {
+  override awarenessUpdateHandler(changes: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) {
+    if (origin === this) return;
+    const self = this.document.clientID;
+    const own = {
+      added: changes.added.filter(id => id === self),
+      updated: changes.updated.filter(id => id === self),
+      removed: changes.removed.filter(id => id === self),
+    };
+    if (own.added.length || own.updated.length || own.removed.length) super.awarenessUpdateHandler(own, origin);
+  }
+}
+
 type EditorCodec = BrowserCodec & {
   createPresence(opts: { awareness: Awareness; user: PresenceUser; tool: string }): Presence;
   createFollow(opts: {
@@ -115,7 +129,7 @@ export function openClient(actor: Actor, room: string, origin: string, endpoint:
   let awarenessFramesReceived = 0;
   let authFailure = '';
   const acknowledgements: { at: number; accepted: boolean }[] = [];
-  const provider = new HocuspocusProvider({
+  const provider = new ClassroomPresenceProvider({
     name: room,
     token: actor.token,
     document: doc,

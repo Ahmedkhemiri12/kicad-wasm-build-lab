@@ -48,3 +48,31 @@ index 2ad84319576280cd3854354aa6cdf6268fa49ef7..930b02a354d8336f2178d660fbec1a94
          g_claims.set(user.id, user.color);
          patch({ user: { ...user } });
          clog("presence: color collision - re-claimed", user.color);
+diff --git a/web/standalone/src/wasm/collab/provider.ts b/web/standalone/src/wasm/collab/provider.ts
+index f28854f2f5a720a6fa1174c032b3770c0a2dd9ef..2c8143ade5c0b5d77751fd284911cc654e524d6d 100644
+--- a/web/standalone/src/wasm/collab/provider.ts
++++ b/web/standalone/src/wasm/collab/provider.ts
+@@ -181,7 +181,22 @@ async function hocuspocusProvider(
+   params: ProviderConfig["params"],
+ ): Promise<YjsProvider> {
+   const { HocuspocusProvider } = await import("@hocuspocus/provider");
+-  const provider = new HocuspocusProvider({
++  // Hocuspocus hooks fire for updates received from the gateway and for
++  // changes to our own state. The gateway already fans out remote events.
++  class ClassroomPresenceProvider extends HocuspocusProvider {
++    override awarenessUpdateHandler(changes: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) {
++      if (origin === this) return;
++      const self = this.document.clientID;
++      const own = {
++        added: changes.added.filter((id) => id === self),
++        updated: changes.updated.filter((id) => id === self),
++        removed: changes.removed.filter((id) => id === self),
++      };
++      if (own.added.length || own.updated.length || own.removed.length) super.awarenessUpdateHandler(own, origin);
++    }
++  }
++  const Provider = import.meta.env.VITE_ELECTRONICS_SHELL === "1" ? ClassroomPresenceProvider : HocuspocusProvider;
++  const provider = new Provider({
+     url: endpoint,
+     name: room,
+     document: doc,
