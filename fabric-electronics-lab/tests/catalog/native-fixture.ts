@@ -53,6 +53,8 @@ export class PinnedLibraries {
   private readonly cache = new Map<string, Promise<string>>();
   private readonly symbols = new Map<string, Promise<Node[]>>();
 
+  constructor(private readonly fetchAsset: typeof fetch = fetch) {}
+
   private read(kind: Kind, path: string): Promise<string> {
     const url = 'https://gitlab.com/kicad/libraries/' + repos[kind] + '/-/raw/' +
       starterKit.library_commits[kind] + '/' + path.split('/').map(encodeURIComponent).join('/');
@@ -67,7 +69,7 @@ export class PinnedLibraries {
     for (let attempt = 0; ; attempt++) {
       let response: Response;
       try {
-        response = await fetch(url, { signal: AbortSignal.timeout(35_000) });
+        response = await this.fetchAsset(url, { signal: AbortSignal.timeout(35_000) });
       } catch (error) {
         if (attempt === 2) throw error;
         await new Promise(resolve => setTimeout(resolve, 750 * (attempt + 1)));

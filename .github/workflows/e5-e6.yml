@@ -101,6 +101,28 @@ jobs:
         id: native
         run: bash scripts/prepare-native-reference.sh "$E5_E6_EVIDENCE/native-reference"
 
+      - name: Restore exact generated controller inputs
+        if: matrix.profile == 'board' || matrix.profile == 'benchmark' || matrix.profile == 'mechanical'
+        id: benchmark_data
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/fab-r4-ready
+          key: fab-r4-inputs-10.0.7-v1-${{ hashFiles('benchmarks/fab-r4/**', 'fabric-electronics-lab/src/catalog/*.json', 'fabric-electronics-lab/tests/benchmark/fill.ts', 'fabric-electronics-lab/ci/prepare-e5-board.sh') }}
+
+      - name: Generate and verify immutable controller inputs
+        if: matrix.profile == 'board' || matrix.profile == 'benchmark' || matrix.profile == 'mechanical'
+        env:
+          E5_BENCHMARK_CACHE_HIT: ${{ steps.benchmark_data.outputs.cache-hit }}
+          NATIVE_KICAD_APP_RUN: ${{ steps.native.outputs.apprun }}
+        run: bash fabric-electronics-lab/ci/prepare-e5-board.sh
+
+      - name: Cache verified CI-generated controller inputs
+        if: (matrix.profile == 'board' || matrix.profile == 'benchmark' || matrix.profile == 'mechanical') && steps.benchmark_data.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/fab-r4-ready
+          key: ${{ steps.benchmark_data.outputs.cache-primary-key }}
+
       - name: Prepare pinned mechanical verification kernel
         if: matrix.profile == 'mechanical' || matrix.profile == 'kernel'
         run: |

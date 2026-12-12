@@ -36,7 +36,37 @@ const version = '10.0.7';
 const basenameNative = 'fab-r4';
 const benchId = 'fab-r4-ctrl-v1';
 const kit = JSON.parse(await readFile(new URL('../../fabric-electronics-lab/src/catalog/fab-r4-kit.json', import.meta.url), 'utf8')) as Kit;
-const auth = new PinnedLibraries();
+let queuedFetch: Promise<unknown> = Promise.resolve();
+let nextRequestAt = 0;
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const fetchPinned: typeof fetch = (resource, options) => {
+  const request = queuedFetch.then(async () => {
+    for (let attempt = 0; ; attempt++) {
+      const remaining = nextRequestAt - Date.now();
+      if (remaining > 0) await sleep(remaining);
+      nextRequestAt = Date.now() + 230;
+      let response: Response;
+      try {
+        response = await fetch(resource, { ...options, signal: AbortSignal.timeout(35_000) });
+      } catch (error) {
+        if (attempt === 5) throw error;
+        await sleep(Math.min(45_000, 2_500 * 2 ** attempt));
+        continue;
+      }
+      if ((response.status !== 429 && response.status < 500) || attempt === 5) return response;
+      await response.body?.cancel();
+      const retryAfter = response.headers.get('retry-after');
+      const retry = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 :
+        retryAfter ? Date.parse(retryAfter) - Date.now() : Number.NaN;
+      const backoff = Math.min(60_000, Math.max(6_000, Number.isFinite(retry) ? retry : 5_000 * 2 ** attempt));
+      nextRequestAt = Date.now() + backoff;
+      console.log('Pinned GitLab source returned HTTP ' + response.status + '; waiting ' + backoff + ' ms before retry');
+    }
+  });
+  queuedFetch = request.catch(() => undefined);
+  return request;
+};
+const auth = new PinnedLibraries(fetchPinned);
 const libraryFiles: Record<string, Asset> = {};
 const byId = new Map(starterKit.parts.map(part => [part.id, part]));
 const wantedParts = new Map<string, CatalogPart>([
@@ -108,23 +138,15 @@ async function downloadModel(part: CatalogPart) {
   const source = 'https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/' + starterKit.library_commits.models + '/' +
     part.step_model.split('/').map(encodeURIComponent).join('/');
   const path = 'models/' + basename(part.step_model).replace(/[^A-Za-z0-9._-]/g, '_');
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const response = await fetch(source, { signal: AbortSignal.timeout(35_000) });
-      assert(response.ok, 'Pinned STEP source HTTP ' + response.status + ': ' + source);
-      const bytes = Buffer.from(await response.arrayBuffer());
-      assert(bytes.length > 10 && bytes.length < 16 * 1024 * 1024 && bytes.toString('utf8', 0, 128).includes('ISO-10303-21;'),
-        'Invalid STEP asset from ' + source);
-      assert.match(bytes.toString('utf8'), /END-ISO-10303-21;\s*$/);
-      await writeFile(join(out, path), bytes);
-      libraryFiles[path] = { source, bytes: bytes.length, sha256: digest(bytes) };
-      return path;
-    } catch (error) {
-      if (attempt === 2) throw error;
-      await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 900));
-    }
-  }
-  throw new Error('Unreachable STEP source retry');
+  const response = await fetchPinned(source);
+  assert(response.ok, 'Pinned STEP source HTTP ' + response.status + ': ' + source);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert(bytes.length > 10 && bytes.length < 16 * 1024 * 1024 && bytes.toString('utf8', 0, 128).includes('ISO-10303-21;'),
+    'Invalid STEP asset from ' + source);
+  assert.match(bytes.toString('utf8'), /END-ISO-10303-21;\s*$/);
+  await writeFile(join(out, path), bytes);
+  libraryFiles[path] = { source, bytes: bytes.length, sha256: digest(bytes) };
+  return path;
 }
 
 const bindings = new Map<string, BoundPart>();
