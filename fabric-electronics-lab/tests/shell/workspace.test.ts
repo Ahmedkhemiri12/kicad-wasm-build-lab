@@ -47,6 +47,7 @@ type Client = {
   name: string; context: BrowserContext; page: Page; engine: string; version: string;
   sockets: Wire[]; requestFailures: { url: string; failure: string }[]; pageErrors: string[];
   responseCodes: { path: string; status: number }[];
+  console: { type: string; message: string }[];
 };
 
 function assertHeaders(headers: Record<string, string>) {
@@ -182,8 +183,12 @@ async function importBrowser(browser: Browser, engine: string, name: string,
   });
   const page = await context.newPage();
   const client: Client = { name, context, page, engine, version: browser.version(), sockets: [], requestFailures: [],
-    pageErrors: [], responseCodes: [] };
+    pageErrors: [], responseCodes: [], console: [] };
   page.on('pageerror', error => client.pageErrors.push(error.message.slice(0, 1000)));
+  page.on('console', message => {
+    if (client.console.length >= 100 || !['warning', 'error'].includes(message.type())) return;
+    client.console.push({ type: message.type(), message: message.text().slice(0, 1000) });
+  });
   page.on('requestfailed', request => client.requestFailures.push({ url: request.url(), failure: request.failure()?.errorText ?? '' }));
   page.on('response', response => {
     client.responseCodes.push({ path: new URL(response.url()).pathname, status: response.status() });
@@ -452,7 +457,7 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
     await a.page.getByLabel('From', { exact: true }).selectOption({ label: 'Revision 1' });
     await a.page.getByLabel('To', { exact: true }).selectOption({ label: 'Revision 2' });
     const diff = await verifyJob('Compare revisions', 'visual_diff', rev1);
-    async function visibleOverlay(tool: 'pcb' | 'schematic') {
+    const visibleOverlay = async (tool: 'pcb' | 'schematic') => {
       const image = a.page.getByRole('img', { name: tool + ' highlighted revision overlay', exact: true });
       await image.waitFor();
       await a.page.waitForFunction(alt => {
@@ -466,7 +471,7 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
       const bytes = await response.body();
       assert.equal(sha256(bytes), jobFile(diff, tool + '-overlay.png').sha256);
       await writeFile(join(evidence, 'shell-' + tool + '-diff.png'), bytes);
-    }
+    };
     await visibleOverlay('pcb');
     await button(a, 'Schematic overlay').click();
     await visibleOverlay('schematic');

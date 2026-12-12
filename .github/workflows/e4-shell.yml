@@ -77,6 +77,18 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Apply tracked editor presence fix for larger classrooms
+        if: matrix.profile == 'load' || matrix.profile == 'shell'
+        run: |
+          patch="$GITHUB_WORKSPACE/patches/e4-shell-presence-capacity.patch"
+          git -C "$SOURCE_DIR" apply --check --index "$patch"
+          git -C "$SOURCE_DIR" apply "$patch"
+          git -C "$SOURCE_DIR" diff --check
+          cp "$patch" "$E4S_EVIDENCE/corresponding-source/"
+          git -C "$SOURCE_DIR" rev-parse HEAD > "$E4S_EVIDENCE/corresponding-source/presence-upstream.txt"
+          cd "$E4S_EVIDENCE/corresponding-source"
+          sha256sum e4-shell-presence-capacity.patch > presence-patch.sha256
+
       - name: Install locked laboratory dependencies and private runner state
         run: bash fabric-electronics-lab/ci/prepare-runner.sh
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
@@ -42,7 +42,11 @@ type EditorCodec = BrowserCodec & {
 
 export async function loadClientCodec(source: string, scratch: string) {
   const native = await loadPinnedCodec(source, scratch);
-  await promisify(execFile)('git', ['-C', source, 'diff', '--quiet', 'HEAD', '--', 'web/standalone/src/wasm/collab']);
+  const expectedPatch = await readFile(new URL('../../../patches/e4-shell-presence-capacity.patch', import.meta.url), 'utf8');
+  const { stdout: collabDiff } = await promisify(execFile)('git',
+    ['-C', source, 'diff', '--full-index', 'HEAD', '--', 'web/standalone/src/wasm/collab']);
+  assert.equal(collabDiff.replaceAll('\r\n', '\n'), expectedPatch.replaceAll('\r\n', '\n'),
+    'Apply the exact tracked classroom presence capacity patch before the CI soak');
   const collab = resolve(source, 'web/standalone/src/wasm/collab');
   const wire = resolve(source, 'web/pcbjam-shared/src/presence-wire.ts');
   const bundled = await build({
@@ -107,6 +111,8 @@ export function openClient(actor: Actor, room: string, origin: string, endpoint:
   const doc = new Y.Doc();
   let authentications = 0;
   let framesReceived = 0;
+  let awarenessFramesSent = 0;
+  let awarenessFramesReceived = 0;
   let authFailure = '';
   const acknowledgements: { at: number; accepted: boolean }[] = [];
   const provider = new HocuspocusProvider({
@@ -116,11 +122,16 @@ export function openClient(actor: Actor, room: string, origin: string, endpoint:
     websocketProvider: transport,
     onAuthenticated: () => { authentications++; },
     onAuthenticationFailed: ({ reason }) => { authFailure = reason; },
+    onOutgoingMessage: ({ message }) => {
+      if (message.type === MessageType.Awareness) awarenessFramesSent++;
+    },
     onMessage: ({ event }) => {
       framesReceived++;
       const decoder = createDecoder(new Uint8Array(event.data as ArrayBuffer));
       assert.equal(readVarString(decoder), room, 'Socket received a different classroom document');
-      if (readVarUint(decoder) === MessageType.SyncStatus) {
+      const type = readVarUint(decoder);
+      if (type === MessageType.Awareness) awarenessFramesReceived++;
+      if (type === MessageType.SyncStatus) {
         acknowledgements.push({ at: performance.now(), accepted: readVarInt(decoder) === 1 });
       }
     },
@@ -145,6 +156,8 @@ export function openClient(actor: Actor, room: string, origin: string, endpoint:
     actor, doc, provider, transport, presence, follow, acknowledgements,
     get authentications() { return authentications; },
     get framesReceived() { return framesReceived; },
+    get awarenessFramesSent() { return awarenessFramesSent; },
+    get awarenessFramesReceived() { return awarenessFramesReceived; },
     get authFailure() { return authFailure; },
     get fitted() { return fitted; },
     get fits() { return fits; },

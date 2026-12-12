@@ -1,0 +1,50 @@
+diff --git a/web/standalone/src/wasm/collab/presence.ts b/web/standalone/src/wasm/collab/presence.ts
+index 2ad84319576280cd3854354aa6cdf6268fa49ef7..930b02a354d8336f2178d660fbec1a9488816718 100644
+--- a/web/standalone/src/wasm/collab/presence.ts
++++ b/web/standalone/src/wasm/collab/presence.ts
+@@ -107,7 +107,8 @@ function lowestFreeColor(
+   ownClientId: number,
+   ownUserId: string,
+   seedColors?: ReadonlyMap<string, string>,
+-): string {
++  allowReuse = true,
++): string | undefined {
+   const usage = new Array(PRESENCE_COLORS.length).fill(0);
+ 
+   for (const [clientId, state] of states) {
+@@ -126,6 +127,7 @@ function lowestFreeColor(
+   }
+ 
+   const min = Math.min(...usage);
++  if (min > 0 && !allowReuse) return undefined;
+   return PRESENCE_COLORS[usage.indexOf(min)]!;
+ }
+ 
+@@ -218,7 +220,7 @@ export function createPresence(opts: {
+       awareness.clientID,
+       opts.user.id,
+       seeds(),
+-    );
++    ) ?? PRESENCE_COLORS[0];
+   }
+   g_claims.set(opts.user.id, claimed);
+ 
+@@ -312,12 +314,17 @@ export function createPresence(opts: {
+       }
+ 
+       if (parsed.data.user.color === user.color && clientId < awareness.clientID) {
+-        user.color = lowestFreeColor(
++        const available = lowestFreeColor(
+           awareness.getStates(),
+           awareness.clientID,
+           user.id,
+           seeds(),
++          false,
+         );
++        // Large rooms must reuse colors. Re-publishing a collision without a
++        // genuinely free slot makes awareness clients trigger one another.
++        if (!available) return;
++        user.color = available;
+         g_claims.set(user.id, user.color);
+         patch({ user: { ...user } });
+         clog("presence: color collision - re-claimed", user.color);

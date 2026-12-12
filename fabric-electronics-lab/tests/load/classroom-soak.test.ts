@@ -78,10 +78,12 @@ test('15 authenticated classroom clients converge after drive transfers and sock
   const result = {
     qualification: 'E4_Shell-classroom-load',
     status: 'fail',
-    participants: [] as { name: string; role: Actor['role']; authentications?: number; framesReceived?: number }[],
+    participants: [] as { name: string; role: Actor['role']; authentications?: number; framesReceived?: number;
+      awarenessFramesSent?: number; awarenessFramesReceived?: number }[],
     workload: { acknowledgedEdits: 0, lostAcknowledgedEdits: null as number | null,
       unauthorizedWritesAccepted: null as number | null, presenceTicks: 0, presencePublications: 0, cursorDeliveries: 0,
-      driveGrants: 0, driveReleases: 0, minimumSoakMs, awarenessCadenceMs, editCadenceMs: cadenceMs },
+      driveGrants: 0, driveReleases: 0, minimumSoakMs, awarenessCadenceMs, editCadenceMs: cadenceMs,
+      awarenessFramesSent: 0, awarenessFramesReceived: 0, awarenessFramesBudget: 0 },
     edits: [] as Edit[],
     negative: [] as { actor: string; phase: string; accepted: boolean; attemptedX: number }[],
     externalRequests: 0,
@@ -122,6 +124,16 @@ test('15 authenticated classroom clients converge after drive transfers and sock
     return undefined;
   }, 30_000);
   let awarenessTimer: NodeJS.Timeout | undefined;
+  function recordParticipants() {
+    result.participants = clients.map(({ actor, authentications, framesReceived, awarenessFramesSent, awarenessFramesReceived }) => ({
+      name: actor.name, role: actor.role, authentications, framesReceived, awarenessFramesSent, awarenessFramesReceived,
+    }));
+    result.workload.awarenessFramesSent = clients.reduce((sum, client) => sum + client.awarenessFramesSent, 0);
+    result.workload.awarenessFramesReceived = clients.reduce((sum, client) => sum + client.awarenessFramesReceived, 0);
+    // Spare budget covers initial color claims, reconnects, and native
+    // awareness heartbeats as well as schedulers combining cursor publishes.
+    result.workload.awarenessFramesBudget = result.workload.presencePublications * 2 + clientCount * 24;
+  }
   const broadcastChannel = Object.getOwnPropertyDescriptor(globalThis, 'BroadcastChannel');
   Object.defineProperty(globalThis, 'BroadcastChannel', {
     configurable: true,
@@ -480,15 +492,18 @@ test('15 authenticated classroom clients converge after drive transfers and sock
     assert(fullLoad.every(edit => Object.keys(edit.peerDeliveriesMs).length === clientCount - 1));
     result.timing = { peerDeliveryAt15: latency(fullLoad.flatMap(edit => Object.values(edit.peerDeliveriesMs))),
       persistedAckAt15: latency(fullLoad.map(edit => edit.ackMs)) };
-    result.participants = clients.map(({ actor, authentications, framesReceived }) => ({
-      name: actor.name, role: actor.role, authentications, framesReceived,
-    }));
-    assert(result.participants.every(actor => typeof actor.framesReceived === 'number' && actor.framesReceived > editsPerDriver));
+    recordParticipants();
+    assert(result.participants.every(actor => (actor.framesReceived ?? 0) > editsPerDriver));
+    assert(result.workload.awarenessFramesSent <= result.workload.awarenessFramesBudget,
+      'Awareness clients emitted excess frames for the published cursor, follow and reconnect workload');
+    assert(result.workload.awarenessFramesReceived <= result.workload.awarenessFramesBudget * clientCount,
+      'Gateway awareness fanout exceeded the bounded 15-client workload');
     assert.equal(result.externalRequests, 0);
     assert.equal(result.broadcastChannelCalls, 0);
     result.status = 'pass';
   } catch (error) {
     result.failure = error instanceof Error ? error.stack ?? error.message : String(error);
+    if (clients.length) recordParticipants();
     throw error;
   } finally {
     clearInterval(awarenessTimer);
@@ -522,6 +537,8 @@ test('15 authenticated classroom clients converge after drive transfers and sock
       '| Unauthorized writes accepted | ' + (result.workload.unauthorizedWritesAccepted ?? 'unverified') + ' of ' + result.negative.length + ' submitted |',
       '| Injected socket outages and successful reconnects | ' + result.disconnects.length + ' |',
       '| Verified peer cursor deliveries | ' + result.workload.cursorDeliveries + ' |',
+      '| Awareness frames submitted by clients / received from gateway | ' + result.workload.awarenessFramesSent +
+        ' / ' + result.workload.awarenessFramesReceived + ' |',
       '| Follow viewport checks | ' + result.follows.length + ' broadcasts, ' + result.follows.reduce((count, row) => count + row.deliveries, 0) + ' observed fits |',
       '| Exact snapshot manifest SHA-256 across all clients | ' + (result.final?.manifestSha256 ?? 'unverified') + ' |',
       '',
