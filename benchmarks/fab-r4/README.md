@@ -17,6 +17,8 @@ The hosted generator can use the same pinned GitLab library objects through a bo
 
 The bench SPICE checks use the native netlist endpoints for R51/C21 and R8/R9. The first is a driven 10 kΩ / 100 nF RC path. The second scales 24 V to 4.0 V at TP1 and ends at a test pad.
 
+The 0.20 mm minimum board drill retains the ESP32-S3 stock ground pad plating and stays above the published 0.15 mm multilayer drill minimum. The custom routed-via rule still requires 0.30 mm drills and 0.60 mm diameter.
+
 The review must assess buck compensation and transient response, regulator thermal performance, motor current limits, antenna and USB layout, switching waveforms, and the suitability of the stop circuit for any intended machine. The candidate 15 mm bulk capacitor is a mechanical comparison part, and electrical review must account for its different capacitance.
 
 [KiCad 10 CLI and DRC](https://docs.kicad.org/10.0/en/cli/cli.html) · [JLCPCB manufacturing capabilities](https://jlcpcb.com/capabilities/Capabilities?type=1) · [GCT USB-C connector](https://www.digikey.com/en/products/detail/gct/USB4085-GF-A/9859662) · [Espressif ESP32-S3-WROOM-1 datasheet](https://www.espressif.com/sites/default/files/documentation/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf)

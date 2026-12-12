@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { starterKit, type CatalogPart } from '../../fabric-electronics-lab/src/catalog/index.js';
 import { PinnedLibraries } from '../../fabric-electronics-lab/tests/catalog/native-fixture.js';
 import { copperLayers, dimensions, holes, placementPlan, sharedParts, sheets, spice,
   type Placement, type SheetName } from './design.js';
 import { routeBoard, type PadSite, type Point } from './router.js';
 import { createPinnedGitFetcher } from './asset-fallback.js';
+import { box, placeFootprints } from './placement.js';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'The benchmark is generated on GitHub Actions');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted', 'Use a GitHub-hosted runner');
@@ -75,6 +76,7 @@ const wantedParts = new Map<string, CatalogPart>([
 ]);
 const gitCache = process.env.E5_KICAD_GIT_CACHE;
 const placementKeys = new Set(placementPlan.map(item => item.part));
+const pairOfMechanicalFootprints = ['TestPoint:TestPoint_Pad_D1.5mm', 'MountingHole:MountingHole_3.2mm_M3'] as const;
 const selectedParts = [...wantedParts.entries()].filter(([key]) => placementKeys.has(key)).map(([, part]) => part);
 const referencePath = (reference: string, directoryExtension: string, fileExtension: string) => {
   const [library, identity] = reference.split(':');
@@ -92,7 +94,8 @@ const fetchPinned = gitCache ? await createPinnedGitFetcher(gitCache, {
     'Amplifier_Current.kicad_symdir/INA180A1.kicad_sym',
   ] },
   'kicad-footprints': { commit: starterKit.library_commits.footprints,
-    paths: selectedParts.map(part => referencePath(part.footprint_ref, '.pretty', '.kicad_mod')) },
+    paths: [...selectedParts.map(part => part.footprint_ref), ...pairOfMechanicalFootprints]
+      .map(ref => referencePath(ref, '.pretty', '.kicad_mod')) },
   'kicad-packages3D': { commit: starterKit.library_commits.models, paths: selectedParts.map(part => part.step_model) },
 }) : fetchRawPinned;
 const auth = new PinnedLibraries(fetchPinned);
@@ -189,11 +192,10 @@ for (const key of hardware) {
 bindings.set('flag', { catalog: null, symbolRef: 'power:PWR_FLAG', symbol: await auth.symbol('power:PWR_FLAG') });
 bindings.set('testpoint', {
   catalog: null, symbolRef: 'Connector:TestPoint', symbol: await auth.symbol('Connector:TestPoint'),
-  footprintRef: 'TestPoint:TestPoint_Pad_D1.5mm',
-  footprint: ['footprint', quote('TestPoint_Pad_D1.5mm'), ['layer', quote('F.Cu')],
-    ['attr', 'smd', 'exclude_from_bom', 'exclude_from_pos_files'],
-    ['pad', quote('1'), 'smd', 'circle', ['at', '0', '0'], ['size', '1.5', '1.5'], ['layers', quote('F.Cu'), quote('F.Mask')]]],
+  footprintRef: pairOfMechanicalFootprints[0],
+  footprint: await auth.footprintByRef(pairOfMechanicalFootprints[0]),
 });
+const holeFootprint = await auth.footprintByRef(pairOfMechanicalFootprints[1]);
 
 const rootUuid = uuid('root');
 const sheetId = (name: SheetName) => uuid('sheet/' + name);
@@ -201,7 +203,7 @@ const sheetPath = (name: SheetName) => quote('/' + JSON.parse(rootUuid) + '/' + 
 const top = '(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0")';
 const inheritance = (input: BoundPart): List => ['symbol', quote(input.symbolRef), ...input.symbol.slice(2)];
 const edges = (x: number, y: number): List => ['xy', round(x), round(y)];
-const anchorFor = (index: number) => [27 + (index % 7) * 57.15, 25.4 + Math.floor(index / 7) * 43.18] as const;
+const anchorFor = (index: number) => [26.67 + (index % 7) * 57.15, 25.4 + Math.floor(index / 7) * 43.18] as const;
 
 function schematicParts(item: Placement, index: number) {
   const part = bindings.get(item.part)!;
@@ -328,7 +330,7 @@ let hasPadCount = 0;
 
 function boardField(key: string, value: string, x = 0, y = 0, visible = false): List {
   return ['property', quote(key), quote(value), ['at', round(x), round(y), '0'], layer(visible ? 'F.SilkS' : 'F.Fab'),
-    ...(!visible ? [['hide', 'yes']] : []), ['effects', ['font', ['size', '0.75', '0.75'], ['thickness', '0.13']]]];
+    ...(!visible ? [['hide', 'yes']] : []), ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]];
 }
 
 function withUuid(node: List, key: string) {
@@ -347,6 +349,7 @@ function boardFootprint(item: Placement): List {
   const [x, y, angle = 0] = item.at;
   const rotation = angle * Math.PI / 180;
   const settings = new Set(['version', 'generator', 'generator_version', 'at', 'path', 'uuid', 'property', 'model', 'layer']);
+  if (!binding.catalog) settings.add('attr');
   const children = binding.footprint.slice(2).filter((node): node is List => Array.isArray(node) &&
     !settings.has(text(node[0]))).map((child, index) => withUuid(child, item.ref + '/' + index));
   for (const pad of children.filter(child => child[0] === 'pad')) {
@@ -386,6 +389,7 @@ function boardFootprint(item: Placement): List {
   return ['footprint', quote(binding.footprintRef), ['layer', quote('F.Cu')],
     ['at', round(x), round(y), String(angle)], ['uuid', uuid('footprint/' + item.ref)],
     ['path', quote(JSON.parse(sheetPath(item.sheet)) + '/' + JSON.parse(uuid('symbol/' + item.ref)))],
+    ...(!binding.catalog ? [['attr', 'smd', 'exclude_from_bom', 'exclude_from_pos_files']] : []),
     boardField('Reference', item.ref, refPos[0], refPos[1], true),
     boardField('Value', binding.catalog?.specs.value ?? 'TestPoint'),
     ...(binding.catalog ? [
@@ -395,19 +399,26 @@ function boardFootprint(item: Placement): List {
     ...children, ...models];
 }
 
+const candidateFootprints = new Map([...bindings].filter(([, binding]) => binding.footprint)
+  .map(([key, binding]) => [key, binding.footprint!] as const));
+const fixedPlacements = new Set(['J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'J7', 'J8', 'J9', 'C1', 'U3']);
+const physicalPlacement = placeFootprints(placementPlan, candidateFootprints,
+  dimensions.width, dimensions.height,
+  holes.map(hole => box(hole.x, hole.y, hole.keepout / 2, hole.keepout / 2)), fixedPlacements);
 const footprints = placementPlan.filter(item => item.at).map(boardFootprint);
 for (const hole of holes) {
-  footprints.push(['footprint', quote('MountingHole:MountingHole_3.2mm_M3'), layer('F.Cu'),
+  const remove = new Set(['version', 'generator', 'generator_version', 'at', 'path', 'uuid', 'property', 'model', 'layer', 'attr']);
+  const children = holeFootprint.slice(2).filter((node): node is List => Array.isArray(node) &&
+    !remove.has(text(node[0]))).map((child, index) => withUuid(child, hole.ref + '/' + index));
+  footprints.push(['footprint', quote(pairOfMechanicalFootprints[1]), layer('F.Cu'),
     ['at', round(hole.x), round(hole.y)], ['uuid', uuid('hole/' + hole.ref)],
     ['attr', 'through_hole', 'exclude_from_bom', 'exclude_from_pos_files'],
-    boardField('Reference', hole.ref, 0, -3.1, true), boardField('Value', 'M3 NPTH'),
-    ['pad', quote(''), 'np_thru_hole', 'circle', ['at', '0', '0'], ['size', '3.2', '3.2'],
-      ['drill', '3.2'], ['layers', quote('*.Cu'), quote('*.Mask')], ['uuid', uuid('hole-pad/' + hole.ref)]]]);
+    boardField('Reference', hole.ref, 0, -3.1, true), boardField('Value', 'M3 NPTH'), ...children]);
 }
 console.log('Routing ' + placementSites.length + ' pad sites on ' + designNets.length + ' nets');
 const route = routeBoard(dimensions.width, dimensions.height, placementSites,
   [...holes.map(hole => ({ ...hole, radius: hole.keepout / 2 + 0.18 })),
-    { x: 34, y: 52.4, radius: 0, halfWidth: 9.18, halfHeight: 2.58 }],
+    { x: 34, y: 51.375, radius: 0, halfWidth: 24.18, halfHeight: 3.805 }],
   ['USB_D_P', 'USB_D_N', 'BUCK_SW', 'BUCK_BOOT', 'BUCK_FB', 'VM24', 'V5', 'V3V3'].map(name => netCodes.get(name)!));
 const paths: List[] = [
   ...route.tracks.map((track, i): List => ['segment', point('start', track.a), point('end', track.b), ['width', round(track.width)],
@@ -428,16 +439,16 @@ for (const hole of holes) {
   });
   for (const copper of copperLayers) zones.push(zone('', copper.name, polygon, hole.ref + ' standoff keepout ' + copper.name, true));
 }
-const antenna: Point[] = [[25, 50], [43, 50], [43, 54.8], [25, 54.8]];
+const antenna: Point[] = [[10, 47.75], [58, 47.75], [58, 54.8], [10, 54.8]];
 for (const copper of copperLayers) zones.push(zone('', copper.name, antenna, 'Antenna copper keepout ' + copper.name, true));
 
 const silk: List[] = [
   ['gr_text', quote('FAB-R4 CTRL  REV 1'), ['at', '55', '47', '0'], layer('F.SilkS'), ['uuid', uuid('silk/design')],
-    ['effects', ['font', ['size', '0.85', '0.85'], ['thickness', '0.14']]]],
+    ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]],
   ...[['+24V / GND', 64, 2], ['M1', 12, 1.5], ['M2', 25.2, 1.5], ['M3', 38.4, 1.5], ['M4', 51.6, 1.5],
     ['ESTOP NC', 54.9, 20.5], ['I2C', 22, 53.6]].map(([label, x, y]): List => [
     'gr_text', quote(String(label)), ['at', String(x), String(y), '0'], layer('F.SilkS'), ['uuid', uuid('silk/' + label)],
-    ['effects', ['font', ['size', '0.75', '0.75'], ['thickness', '0.13']]]]),
+    ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]]),
 ];
 const stackup = [
   '(setup (stackup',
@@ -468,7 +479,7 @@ const projectTemplate = {
   meta: { filename: basenameNative + '.kicad_pro', version: 1 },
   sheets: sheetNames.map(name => [JSON.parse(sheetId(name)), sheets[name]]),
   board: { design_settings: { rules: {
-    min_clearance: 0.15, min_track_width: 0.18, min_via_diameter: 0.60, min_through_hole_diameter: 0.30,
+    min_clearance: 0.15, min_track_width: 0.18, min_via_diameter: 0.60, min_through_hole_diameter: 0.20,
     min_annular_width: 0.13, min_copper_edge_clearance: 0.25,
   } } },
 };
@@ -488,9 +499,40 @@ await writeFile(join(out, 'jlcpcb_4layer_v1.kicad_dru'), drc);
 await writeFile(join(out, basenameNative + '.kicad_dru'), drc);
 
 const custom = [...bindings.values()].filter(part => part.symbolRef.startsWith('FabR4_Devices:'));
-await writeFile(join(out, 'FabR4_Devices.kicad_sym'),
-  '(kicad_symbol_lib (version 20251024) (generator "kicad_symbol_editor") (generator_version "10.0")\n' +
-    custom.map(part => render(part.symbol)).join('\n') + ')\n');
+const customLibrary = '(kicad_symbol_lib (version 20251024) (generator "kicad_symbol_editor") (generator_version "10.0")\n' +
+  custom.map(part => render(part.symbol)).join('\n') + ')\n';
+const projectLibraryFiles: Record<string, Asset> = {};
+async function includeLibraryFile(path: string, bytes: Buffer | string, source: string) {
+  const absolute = join(out, path);
+  await mkdir(dirname(absolute), { recursive: true });
+  await writeFile(absolute, bytes);
+  projectLibraryFiles[path] = { source, bytes: Buffer.byteLength(bytes), sha256: digest(bytes) };
+}
+const symbolTables = new Map<string, string>([['FabR4_Devices', 'libraries/symbols/FabR4_Devices.kicad_sym']]);
+const footprintTables = new Map<string, string>();
+await includeLibraryFile('libraries/symbols/FabR4_Devices.kicad_sym', customLibrary, 'FAB-R4 schematic generator');
+for (const asset of auth.assets.values()) {
+  const url = new URL(asset.url);
+  const match = /^\/kicad\/libraries\/(kicad-symbols|kicad-footprints)\/-\/raw\/[a-f0-9]{40}\/(.+)$/.exec(url.pathname);
+  assert(match, 'Unexpected authored library source ' + asset.url);
+  const sourcePath = match[2].split('/').map(decodeURIComponent).join('/');
+  const symbol = match[1] === 'kicad-symbols';
+  const directory = sourcePath.split('/')[0];
+  const target = 'libraries/' + (symbol ? 'symbols/' : 'footprints/');
+  const identity = directory.replace(/\.(?:kicad_symdir|pretty)$/, '');
+  (symbol ? symbolTables : footprintTables).set(identity, target + directory);
+  await includeLibraryFile(target + sourcePath, await auth.assetBytes(asset.url), asset.url);
+}
+const writeLibTable = async (type: 'sym' | 'fp', table: ReadonlyMap<string, string>) => {
+  const entries = [...table].sort(([a], [b]) => a.localeCompare(b)).map(([name, path]) => render(
+    ['lib', ['name', quote(name)], ['type', quote('KiCad')], ['uri', quote('$' + '{KIPRJMOD}/' + path)],
+      ['options', quote('')], ['descr', quote('FAB-R4 pinned local copy')]],
+  ));
+  await includeLibraryFile(type + '-lib-table', '(' + type + '_lib_table (version 7)\n' + entries.join('\n') + '\n)\n',
+    'FAB-R4 schematic generator');
+};
+await writeLibTable('sym', symbolTables);
+await writeLibTable('fp', footprintTables);
 
 const review = {
   schema: 'fabric-design-review/v1', design_review_status: 'pending_ee_review',
@@ -506,7 +548,7 @@ const metadata = {
   origin: { boardXY: [0, 0], basis: 'upper-left outline corner' },
   connectors: { usb: { reference: 'J1', edge: 'west', alongEdgeMm: 26, footprintOrigin: [6.1, 23.025], angleDegrees: 270 },
     input: { reference: 'J2', edge: 'north' }, outputs: ['J4', 'J5', 'J6', 'J7'], i2c: 'J8', limits: 'J9', stop: 'J10' },
-  spice, modelFiles: libraryFiles, librarySources: [...auth.assets.values()],
+  spice, physicalPlacement, modelFiles: libraryFiles, projectLibraryFiles, librarySources: [...auth.assets.values()],
   components: placementPlan.filter(part => bindings.get(part.part)!.catalog).map(part => ({
     ref: part.ref, at: part.at, sheet: part.sheet, ...bindings.get(part.part)!.catalog, pins: part.pins,
   })),

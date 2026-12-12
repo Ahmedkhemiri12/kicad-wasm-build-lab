@@ -3,6 +3,7 @@ import { lstat, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import type { Pool } from 'pg';
 import { withProjectLock, sha256, type FileInput, type Project, type Snapshot } from '../../src/control/index.js';
+import { trustedProjectLibraryPath } from '../../src/control/archive.js';
 import { readCatalogBom } from '../../src/catalog/bom.js';
 import { parseSexpr, readGeometry, type SExpression } from '../../src/worker/geometry.js';
 import { NativeSandbox, defaultTimeoutMs, makeWorkspace, removeWorkspace, type Workspace } from '../../src/worker/sandbox.js';
@@ -40,10 +41,12 @@ async function filesIn(root: string, path = root): Promise<FileInput[]> {
     const target = join(path, entry.name);
     const name = relative(root, target).split(sep).join('/');
     if (entry.isDirectory()) {
-      if (name === 'models') output.push(...await filesIn(root, target));
+      if (name === 'models' || /^libraries(?:\/(?:symbols(?:\/[\w.-]+\.kicad_symdir)?|footprints(?:\/[\w.-]+\.pretty)?))?$/.test(name))
+        output.push(...await filesIn(root, target));
       continue;
     }
-    if (!/^(?:[\w.-]+\.kicad_(?:pcb|sch|pro|dru|wks)|models\/[\w.-]+\.step)$/.test(name)) continue;
+    if (!/^(?:[\w.-]+\.kicad_(?:pcb|sch|pro|dru|wks|sym|mod)|models\/[\w.-]+\.step)$/.test(name) &&
+      !trustedProjectLibraryPath.test(name)) continue;
     if (!entry.isFile() || (await lstat(target)).size > 8 * 1024 ** 2) throw new Error('Invalid artifact ' + name);
     output.push({ path: name, bytes: await readFile(target) });
   }
@@ -61,7 +64,9 @@ export async function readBenchmark(root: string) {
   for (const expected of names) assert(files.some(file => file.path === expected), 'Missing benchmark ' + expected);
   const trustedStepModels = new Map(files.filter(file => file.path.startsWith('models/'))
     .map(file => [file.path, sha256(file.bytes)] as const));
-  return { files, metadata, review, trustedStepModels };
+  const trustedProjectLibraries = new Map(files.filter(file => trustedProjectLibraryPath.test(file.path))
+    .map(file => [file.path, sha256(file.bytes)] as const));
+  return { files, metadata, review, trustedStepModels, trustedProjectLibraries };
 }
 
 export function inspectBoard(board: Buffer, manifest: string[]) {
@@ -124,6 +129,7 @@ export async function installBenchmark(pool: Pool, service: {
     }), /disallowed_archive_extension/);
     return service.createSnapshot(db, project.id, student.userId, {
       parentId: null, files: benchmark.files, trustedStepModels: benchmark.trustedStepModels,
+      trustedProjectLibraries: benchmark.trustedProjectLibraries,
     });
   });
 }

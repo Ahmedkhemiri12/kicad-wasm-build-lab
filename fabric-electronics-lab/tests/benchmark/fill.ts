@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFile, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { copyFile, cp, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { sha256 } from '../../src/control/store.js';
 import { NativeSandbox, defaultTimeoutMs, makeWorkspace, removeWorkspace } from '../../src/worker/sandbox.js';
@@ -15,8 +15,10 @@ const workspace = await makeWorkspace();
 try {
   const checkout = await readdir(input,{withFileTypes:true});
   for (const entry of checkout) {
-    if (entry.isFile() && /^(?:[\w.-]+\.kicad_(?:pcb|sch|pro|dru))$/.test(entry.name)) {
+    if (entry.isFile() && /^(?:[\w.-]+\.kicad_(?:pcb|sch|pro|dru|sym)|(?:sym|fp)-lib-table)$/.test(entry.name)) {
       await copyFile(join(input,entry.name),join(workspace.output,entry.name));
+    } else if (entry.isDirectory() && entry.name === 'libraries') {
+      await cp(join(input,entry.name),join(workspace.output,entry.name),{recursive:true,dereference:false});
     }
   }
   const board = join(workspace.output,boardName);

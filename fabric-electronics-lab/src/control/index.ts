@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Pool, PoolClient } from 'pg';
 import { JwtAuthority, identity, roles, type Principal, type Queryable, type Role } from './auth.js';
-import { limits, readArchive, trustedStepModelPath, validateFiles, validatePath, type FileInput } from './archive.js';
+import { limits, readArchive, trustedProjectLibraryPath, trustedStepModelPath, validateFiles, validatePath,
+  type FileInput } from './archive.js';
 import { HttpError, assertInput, bearer, json, readBody, readJson, record, sendError } from './http.js';
 import { sha256, type ObjectStore } from './store.js';
 
@@ -186,26 +187,34 @@ export class ProjectService {
   // Call with the project transaction lock held. Authorization belongs to the
   // request adapter, since the classroom applies drive ownership as well as roles.
   async createSnapshot(db: PoolClient, projectId: string, actorId: string,
-    { parentId, files, trustedStepModels }: { parentId: string | null; files: readonly FileInput[];
-      trustedStepModels?: ReadonlyMap<string, string> }): Promise<Snapshot> {
+    { parentId, files, trustedStepModels, trustedProjectLibraries }: { parentId: string | null; files: readonly FileInput[];
+      trustedStepModels?: ReadonlyMap<string, string>; trustedProjectLibraries?: ReadonlyMap<string,string> }): Promise<Snapshot> {
     const head = await this.getHead(projectId, db);
     if ((head?.id ?? null) !== (parentId?.toLowerCase() ?? null)) {
       throw new HttpError(409, 'snapshot_parent_conflict');
     }
-    // Internal installation can bind exact supplier model bytes. Classroom
-    // checkpoints may carry those same models forward from their parent.
-    const models = new Map<string, string>(head?.manifest.filter(file => trustedStepModelPath.test(file.path))
+    // Internal installation binds exact STEP and portable library bytes.
+    // A classroom checkpoint may carry those same inputs from its parent.
+    const stored = new Map<string, string>(head?.manifest.filter(file =>
+      trustedStepModelPath.test(file.path) || trustedProjectLibraryPath.test(file.path))
       .map(file => [file.path, file.sha256]));
     for (const [path, digest] of trustedStepModels ?? []) {
       if (!trustedStepModelPath.test(path) || !/^[a-f0-9]{64}$/.test(digest))
         throw new HttpError(400, 'invalid_trusted_step_model_binding');
-      models.set(path, digest);
+      stored.set(path, digest);
+    }
+    for (const [path, digest] of trustedProjectLibraries ?? []) {
+      if (!trustedProjectLibraryPath.test(path) || !/^[a-f0-9]{64}$/.test(digest))
+        throw new HttpError(400, 'invalid_trusted_project_library_binding');
+      stored.set(path, digest);
     }
     const approved = new Set<string>();
     for (const file of files) {
-      if (!trustedStepModelPath.test(file.path) || !models.has(file.path)) continue;
-      if (file.bytes.length > limits.fileBytes || file.bytes.subarray(0, 13).toString('ascii') !== 'ISO-10303-21;' ||
-          sha256(file.bytes) !== models.get(file.path)) throw new HttpError(400, 'unverified_step_model_bytes');
+      if (!stored.has(file.path)) continue;
+      if (file.bytes.length > limits.fileBytes || sha256(file.bytes) !== stored.get(file.path))
+        throw new HttpError(400, 'unverified_trusted_project_asset');
+      if (trustedStepModelPath.test(file.path) && file.bytes.subarray(0, 13).toString('ascii') !== 'ISO-10303-21;')
+        throw new HttpError(400, 'unverified_step_model_bytes');
       approved.add(file.path);
     }
     const validated = validateFiles(files, approved);

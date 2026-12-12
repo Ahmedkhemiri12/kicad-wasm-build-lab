@@ -36,6 +36,11 @@ type Position = { cell: number; priority: number };
 const grid = 0.18;
 const trackWidth = 0.22;
 const routeClearance = 0.16;
+const edgeClearance = 0.25;
+const viaRadius = 0.31;
+const trackSpacing = trackWidth + routeClearance;
+const viaTrackSpacing = viaRadius + trackWidth / 2 + routeClearance;
+const viaSpacing = viaRadius * 2 + routeClearance;
 
 class Queue {
   private entries: Position[] = [];
@@ -70,53 +75,131 @@ class Queue {
   }
 }
 
+// Rasterize each undirected grid edge from its canonical start. A grid vertex
+// alone cannot express the clearance between two diagonal track centerlines.
+const forward = [[1, 0], [0, 1], [1, 1], [-1, 1]] as const;
 const deltas = [
-  [-1, 0], [1, 0], [0, -1], [0, 1],
-  [-1, -1], [1, -1], [-1, 1], [1, 1],
+  [-1, 0, 0, true], [1, 0, 0, false], [0, -1, 1, true], [0, 1, 1, false],
+  [-1, -1, 2, true], [1, -1, 3, true], [-1, 1, 3, false], [1, 1, 2, false],
 ] as const;
 const distance = (a: PadSite, b: PadSite) => Math.hypot(a.x - b.x, a.y - b.y);
 const rounded = (value: number) => Number(value.toFixed(5));
 const point = (pad: PadSite): Point => [rounded(pad.x), rounded(pad.y)];
+const sq = (n: number) => n * n;
+
+function pointSegment(p: Point, a: Point, b: Point) {
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  const span = sq(dx) + sq(dy);
+  const parameter = span ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / span)) : 0;
+  return sq(p[0] - a[0] - dx * parameter) + sq(p[1] - a[1] - dy * parameter);
+}
+
+function overlap(a: Point, b: Point, c: Point, d: Point, spacing: number) {
+  return Math.min(a[0], b[0]) <= Math.max(c[0], d[0]) + spacing &&
+    Math.min(c[0], d[0]) <= Math.max(a[0], b[0]) + spacing &&
+    Math.min(a[1], b[1]) <= Math.max(c[1], d[1]) + spacing &&
+    Math.min(c[1], d[1]) <= Math.max(a[1], b[1]) + spacing;
+}
+
+function segmentSpacing(a: Point, b: Point, c: Point, d: Point, spacing: number) {
+  if (!overlap(a, b, c, d, spacing)) return false;
+  const cross = (x: Point, y: Point, z: Point) =>
+    (y[0] - x[0]) * (z[1] - x[1]) - (y[1] - x[1]) * (z[0] - x[0]);
+  // Strict straddling covers crossing interiors. Endpoint/collinear contacts
+  // are covered by the point-to-segment comparisons, including a via center.
+  if (cross(a, b, c) * cross(a, b, d) < 0 && cross(c, d, a) * cross(c, d, b) < 0) return true;
+  const limit = sq(spacing);
+  return pointSegment(a, c, d) < limit || pointSegment(b, c, d) < limit ||
+    pointSegment(c, a, b) < limit || pointSegment(d, a, b) < limit;
+}
+
+function insideEnvelope(a: Point, b: Point, x: number, y: number, halfWidth: number, halfHeight: number) {
+  const left = x - halfWidth, right = x + halfWidth, top = y - halfHeight, bottom = y + halfHeight;
+  let enter = 0, exit = 1;
+  for (const [axis, low, high] of [[0, left, right], [1, top, bottom]] as const) {
+    const delta = b[axis] - a[axis];
+    if (!delta) {
+      if (a[axis] < low || a[axis] > high) return false;
+      continue;
+    }
+    const first = (low - a[axis]) / delta, last = (high - a[axis]) / delta;
+    enter = Math.max(enter, Math.min(first, last));
+    exit = Math.min(exit, Math.max(first, last));
+    if (enter > exit) return false;
+  }
+  return true;
+}
 
 class Router {
   private readonly nx: number;
   private readonly ny: number;
   private readonly plane: number;
-  private readonly pads: Int32Array;
-  private readonly tracksGrid: Int32Array;
+  private readonly occupiedEdges: Int32Array[];
+  private readonly viaPads: Uint8Array;
+  private readonly viaSpacingGrid: Uint8Array;
+  private readonly viaTracks: Int32Array;
+  private readonly viaCenters: Int32Array;
   private readonly score: Float64Array;
   private readonly previous: Int32Array;
   private readonly visited: Uint32Array;
   private generation = 0;
   readonly result: RouteResult = { tracks: [], vias: [], incomplete: [] };
 
-  constructor(width: number, height: number, private readonly keepouts: readonly Block[], pads: readonly PadSite[]) {
+  constructor(private readonly width: number, private readonly height: number, private readonly keepouts: readonly Block[],
+    private readonly sites: readonly PadSite[]) {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width < 2 || height < 2)
+      throw new Error('Invalid benchmark routing board dimensions');
     this.nx = Math.floor(width / grid);
     this.ny = Math.floor(height / grid);
     this.plane = this.nx * this.ny;
     const size = this.plane * 2;
-    this.pads = new Int32Array(size);
-    this.tracksGrid = new Int32Array(size);
+    this.occupiedEdges = forward.map(() => new Int32Array(size));
+    this.viaPads = new Uint8Array(this.plane);
+    this.viaSpacingGrid = new Uint8Array(this.plane);
+    this.viaTracks = new Int32Array(this.plane);
+    this.viaCenters = new Int32Array(this.plane);
     this.score = new Float64Array(size);
     this.previous = new Int32Array(size);
     this.visited = new Uint32Array(size);
-    for (const pad of pads) {
-      const expand = routeClearance + trackWidth / 2 + 0.027;
-      const x0 = Math.ceil((pad.x - pad.halfWidth - expand) / grid);
-      const x1 = Math.floor((pad.x + pad.halfWidth + expand) / grid);
-      const y0 = Math.ceil((pad.y - pad.halfHeight - expand) / grid);
-      const y1 = Math.floor((pad.y + pad.halfHeight + expand) / grid);
-      for (let layer = 0; layer < (pad.through ? 2 : 1); layer++) {
-        for (let y = Math.max(0, y0); y <= Math.min(y1, this.ny - 1); y++) {
-          for (let x = Math.max(0, x0); x <= Math.min(x1, this.nx - 1); x++) {
-            const index = this.cell(x, y, layer);
-            const existing = this.pads[index];
-            const net = pad.net || -1;
-            this.pads[index] = !existing || existing === net ? net : -1;
-          }
+    for (const pad of sites) {
+      const snapX = Math.round(pad.x / grid), snapY = Math.round(pad.y / grid);
+      if (!Number.isFinite(pad.x) || !Number.isFinite(pad.y) || pad.x < 0 || pad.y < 0 ||
+          pad.x > width || pad.y > height || !this.contains(snapX, snapY))
+        throw new Error('Pad ' + pad.ref + '.' + pad.number + ' center outside routing grid at ' + pad.x + ',' + pad.y);
+      const topLeft: Point = [pad.x - pad.halfWidth, pad.y - pad.halfHeight];
+      const bottomRight: Point = [pad.x + pad.halfWidth, pad.y + pad.halfHeight];
+      const gap = routeClearance + trackWidth / 2;
+      this.forBounds(topLeft, bottomRight, gap + grid * Math.SQRT2, (x, y) => {
+        const from: Point = [x * grid, y * grid];
+        for (const [orientation, [dx, dy]] of forward.entries()) {
+          if (!this.contains(x + dx, y + dy) ||
+              !insideEnvelope(from, [(x + dx) * grid, (y + dy) * grid], pad.x, pad.y,
+                pad.halfWidth + gap, pad.halfHeight + gap)) continue;
+          this.block(this.occupiedEdges[orientation], this.cell(x, y, 0), pad.net || -1);
+          if (pad.through) this.block(this.occupiedEdges[orientation], this.cell(x, y, 1), pad.net || -1);
         }
-      }
+      });
+      const padViaGap = viaRadius + routeClearance;
+      this.forBounds(topLeft, bottomRight, padViaGap, (x, y) => { this.viaPads[this.cell(x, y, 0)] = 1; });
     }
+    for (const area of keepouts) {
+      const rx = area.halfWidth ?? area.radius;
+      const ry = area.halfHeight ?? area.radius;
+      const border = trackWidth / 2 + grid * Math.SQRT2;
+      this.forBounds([area.x - rx, area.y - ry], [area.x + rx, area.y + ry], border, (x, y) => {
+        const from: Point = [x * grid, y * grid];
+        for (const [orientation, [dx, dy]] of forward.entries()) {
+          if (!this.contains(x + dx, y + dy) ||
+              this.outsideKeepouts(from, [(x + dx) * grid, (y + dy) * grid], trackWidth / 2)) continue;
+          this.occupiedEdges[orientation][this.cell(x, y, 0)] = -1;
+          this.occupiedEdges[orientation][this.cell(x, y, 1)] = -1;
+        }
+      });
+    }
+  }
+
+  private contains(x: number, y: number) {
+    return x >= 0 && x < this.nx && y >= 0 && y < this.ny;
   }
 
   private cell(x: number, y: number, layer: number) {
@@ -132,8 +215,12 @@ class Router {
     return [flat % this.nx, Math.floor(flat / this.nx)];
   }
 
-  private padCell(pad: PadSite, layer: number) {
-    return this.cell(Math.round(pad.x / grid), Math.round(pad.y / grid), layer);
+  private forBounds(a: Point, b: Point, border: number, visit: (x: number, y: number) => void) {
+    const x0 = Math.max(0, Math.ceil((Math.min(a[0], b[0]) - border) / grid));
+    const y0 = Math.max(0, Math.ceil((Math.min(a[1], b[1]) - border) / grid));
+    const x1 = Math.min(this.nx - 1, Math.floor((Math.max(a[0], b[0]) + border) / grid));
+    const y1 = Math.min(this.ny - 1, Math.floor((Math.max(a[1], b[1]) + border) / grid));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) visit(x, y);
   }
 
   private boardPoint(index: number): Point {
@@ -141,45 +228,52 @@ class Router {
     return [rounded(x * grid), rounded(y * grid)];
   }
 
-  private free(x: number, y: number, layer: number, net: number, target: number) {
-    if (x < 3 || y < 3 || x >= this.nx - 2 || y >= this.ny - 2) return false;
-    const index = this.cell(x, y, layer);
-    if (index === target) return true;
-    if (this.pads[index] && this.pads[index] !== net) return false;
-    if (this.tracksGrid[index] && this.tracksGrid[index] !== net) return false;
-    const px = x * grid, py = y * grid;
+  private outsideKeepouts(a: Point, b: Point, radius: number) {
     return !this.keepouts.some(area => area.halfWidth && area.halfHeight
-      ? Math.abs(px - area.x) < area.halfWidth && Math.abs(py - area.y) < area.halfHeight
-      : Math.abs(px - area.x) < area.radius && Math.abs(py - area.y) < area.radius &&
-        Math.hypot(area.x - px, area.y - py) < area.radius);
+      ? insideEnvelope(a, b, area.x, area.y, area.halfWidth + radius, area.halfHeight + radius)
+      : pointSegment([area.x, area.y], a, b) < sq(area.radius + radius));
+  }
+
+  private insideEdge(point: Point, radius: number) {
+    const gap = edgeClearance + radius;
+    return point[0] >= gap - 1e-8 && point[1] >= gap - 1e-8 &&
+      point[0] <= this.width - gap + 1e-8 && point[1] <= this.height - gap + 1e-8;
+  }
+
+  private gridPointInsideEdge(x: number, y: number) {
+    return this.contains(x, y) && this.insideEdge([x * grid, y * grid], trackWidth / 2);
   }
 
   private canDropVia(x: number, y: number, net: number) {
-    if (x < 6 || y < 6 || x >= this.nx - 5 || y >= this.ny - 5) return false;
-    for (let dy = -2; dy <= 2; dy++) {
-      for (let dx = -2; dx <= 2; dx++) {
-        if (dx * dx + dy * dy > 4) continue;
-        for (let layer = 0; layer < 2; layer++) {
-          const index = this.cell(x + dx, y + dy, layer);
-          if (this.pads[index] || !this.free(x + dx, y + dy, layer, net, -1)) return false;
-        }
-      }
-    }
-    return true;
+    const cell = this.cell(x, y, 0);
+    if (this.viaCenters[cell]) return this.viaCenters[cell] === net;
+    const center: Point = [x * grid, y * grid];
+    return !this.viaPads[cell] && !this.viaSpacingGrid[cell] &&
+      (!this.viaTracks[cell] || this.viaTracks[cell] === net) &&
+      this.insideEdge(center, viaRadius) && this.outsideKeepouts(center, center, viaRadius);
   }
 
-  private path(start: number, end: number, net: number): number[] | undefined {
-    if (start === end) return [start];
-    const [targetX, targetY] = this.coordinates(end);
+  private path(starts: number[], ends: number[], net: number, excludedVias: ReadonlySet<number>): number[] | undefined {
+    if (!starts.length || !ends.length) return undefined;
+    const destinations = new Set(ends);
+    const [targetX, targetY] = this.coordinates(ends[0]);
+    const targetLayer = this.back(ends[0]);
+    const targetRadius = Math.max(...ends.map(index => {
+      const [x, y] = this.coordinates(index);
+      return Math.hypot(x - targetX, y - targetY);
+    }));
     const heuristic = (x: number, y: number, layer: number) =>
-      Math.hypot(targetX - x, targetY - y) + (layer !== this.back(end) ? 6 : 0);
+      Math.max(0, Math.hypot(targetX - x, targetY - y) - targetRadius) + (layer !== targetLayer ? 6 : 0);
     const queue = new Queue();
     const generation = ++this.generation;
-    this.score[start] = 0;
-    this.visited[start] = generation;
-    this.previous[start] = -1;
-    const [sx, sy] = this.coordinates(start);
-    queue.push(start, heuristic(sx, sy, this.back(start)));
+    for (const [rank, start] of starts.entries()) {
+      const distancePenalty = rank / starts.length;
+      this.score[start] = distancePenalty;
+      this.visited[start] = generation;
+      this.previous[start] = -1;
+      const [sx, sy] = this.coordinates(start);
+      queue.push(start, distancePenalty + heuristic(sx, sy, this.back(start)));
+    }
     const offer = (index: number, previous: number, next: number, h: number) => {
       if (this.visited[index] === generation && this.score[index] <= next) return;
       this.visited[index] = generation;
@@ -191,51 +285,125 @@ class Router {
       const entry = queue.pop();
       if (!entry) return undefined;
       const { cell, priority } = entry;
-      if (cell === end) {
+      if (destinations.has(cell)) {
         const path: number[] = [];
-        for (let index = end; index !== -1; index = this.previous[index]) path.push(index);
+        for (let index = cell; index !== -1; index = this.previous[index]) path.push(index);
         return path.reverse();
       }
       const [x, y] = this.coordinates(cell);
       const layer = this.back(cell);
       const score = this.score[cell];
       if (priority > score + heuristic(x, y, layer) + 1e-8) continue;
-      for (const [dx, dy] of deltas) {
+      for (const [dx, dy, orientation, reverse] of deltas) {
         const avoidCorner = dx !== 0 && dy !== 0;
-        if (!this.free(x + dx, y + dy, layer, net, end)) continue;
-        if (avoidCorner && (!this.free(x + dx, y, layer, net, end) || !this.free(x, y + dy, layer, net, end))) continue;
+        if (!this.gridPointInsideEdge(x + dx, y + dy)) continue;
+        const nextCell = this.cell(x + dx, y + dy, layer);
+        const obstacle = this.occupiedEdges[orientation][reverse ? nextCell : cell];
+        if (obstacle && obstacle !== net) continue;
         const tendency = (layer === 0 && dy !== 0 || layer === 1 && dx !== 0) ? 0.08 : 0;
-        offer(this.cell(x + dx, y + dy, layer), cell, score + (avoidCorner ? 1.414214 : 1) + tendency,
+        offer(nextCell, cell, score + (avoidCorner ? 1.414214 : 1) + tendency,
           heuristic(x + dx, y + dy, layer));
       }
       const other = 1 - layer;
-      if (this.canDropVia(x, y, net)) offer(this.cell(x, y, other), cell, score + 10, heuristic(x, y, other));
+      if (!excludedVias.has(cell % this.plane) && this.canDropVia(x, y, net))
+        offer(this.cell(x, y, other), cell, score + 10, heuristic(x, y, other));
     }
   }
 
-  private occupy(index: number, net: number, radius: number) {
-    const [x, y] = this.coordinates(index);
-    const z = this.back(index);
-    for (let dy = -radius; dy <= radius; dy++) {
-      for (let dx = -radius; dx <= radius; dx++) {
-        if (dx * dx + dy * dy > radius * radius) continue;
-        if (x + dx < 0 || x + dx >= this.nx || y + dy < 0 || y + dy >= this.ny) continue;
-        const cell = this.cell(x + dx, y + dy, z);
-        this.tracksGrid[cell] ||= net;
+  private block(array: Int32Array, cell: number, net: number) {
+    const current = array[cell];
+    array[cell] = !current || current === net ? net : -1;
+  }
+
+  private occupyEdges(a: Point, b: Point, layer: number, net: number, spacing: number) {
+    const stop = spacing + grid * Math.SQRT2;
+    this.forBounds(a, b, stop, (x, y) => {
+      const p: Point = [x * grid, y * grid];
+      const index = this.cell(x, y, layer);
+      for (const [orientation, [dx, dy]] of forward.entries()) {
+        if (this.contains(x + dx, y + dy) &&
+            segmentSpacing(a, b, p, [(x + dx) * grid, (y + dy) * grid], spacing))
+          this.block(this.occupiedEdges[orientation], index, net);
       }
+    });
+  }
+
+  private occupyTrack(a: Point, b: Point, layer: number, net: number) {
+    // Subdivide long segments only for the raster bounds, not in the output.
+    // A long diagonal would otherwise visit nearly an entire board rectangle.
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const slices = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 1.5));
+    let start = a;
+    for (let i = 1; i <= slices; i++) {
+      const finish: Point = i === slices ? b : [a[0] + dx * i / slices, a[1] + dy * i / slices];
+      this.occupyEdges(start, finish, layer, net, trackSpacing);
+      this.forBounds(start, finish, viaTrackSpacing, (x, y) => {
+        if (pointSegment([x * grid, y * grid], start, finish) < sq(viaTrackSpacing))
+          this.block(this.viaTracks, this.cell(x, y, 0), net);
+      });
+      start = finish;
+    }
+  }
+
+  private occupyVia(index: number, net: number) {
+    const xy = index % this.plane;
+    if (this.viaCenters[xy] === net) return;
+    this.viaCenters[xy] = net;
+    const at = this.boardPoint(index);
+    this.result.vias.push({ at, net });
+    for (const layer of [0, 1]) this.occupyEdges(at, at, layer, net, viaTrackSpacing);
+    this.forBounds(at, at, viaSpacing, (x, y) => {
+      if (sq(x * grid - at[0]) + sq(y * grid - at[1]) < sq(viaSpacing))
+        this.viaSpacingGrid[this.cell(x, y, 0)] = 1;
+    });
+  }
+
+  private endpoints(pad: PadSite, layer: number, net: number) {
+    const origin = point(pad);
+    const x0 = Math.round(origin[0] / grid), y0 = Math.round(origin[1] / grid);
+    const trackLayer = layer ? 'B.Cu' : 'F.Cu';
+    const candidates: number[] = [];
+    if (!this.insideEdge(origin, trackWidth / 2)) return candidates;
+    for (const [dx, dy] of [[0, 0], ...deltas]) {
+      const x = x0 + dx, y = y0 + dy;
+      if (!this.gridPointInsideEdge(x, y)) continue;
+      const at: Point = [x * grid, y * grid];
+      if (!this.outsideKeepouts(origin, at, trackWidth / 2)) continue;
+      const gap = routeClearance + trackWidth / 2;
+      if (this.sites.some(other => other.net !== net && (!layer || other.through) &&
+          insideEnvelope(origin, at, other.x, other.y, other.halfWidth + gap, other.halfHeight + gap))) continue;
+      if (this.result.tracks.some(track => track.net !== net && track.layer === trackLayer &&
+          segmentSpacing(origin, at, track.a, track.b, trackSpacing))) continue;
+      if (this.result.vias.some(via => via.net !== net &&
+          pointSegment(via.at, origin, at) < sq(viaTrackSpacing))) continue;
+      candidates.push(this.cell(x, y, layer));
+    }
+    return candidates.sort((a, b) => pointSegment(origin, this.boardPoint(a), this.boardPoint(a)) -
+      pointSegment(origin, this.boardPoint(b), this.boardPoint(b)));
+  }
+
+  private conflictingVia(path: number[]) {
+    const newVias: Point[] = [];
+    for (let i = 1; i < path.length; i++) {
+      const now = path[i];
+      if (this.back(now) === this.back(path[i - 1]) || this.viaCenters[now % this.plane]) continue;
+      const at = this.boardPoint(now);
+      if (newVias.some(other => sq(at[0] - other[0]) + sq(at[1] - other[1]) < sq(viaSpacing))) return now % this.plane;
+      newVias.push(at);
     }
   }
 
   private record(path: number[], from: PadSite, to: PadSite, net: number) {
     const addTrack = (a: Point, b: Point, layer: number) => {
-      if (a[0] !== b[0] || a[1] !== b[1]) this.result.tracks.push({ a, b, layer: layer ? 'B.Cu' : 'F.Cu', net, width: trackWidth });
+      if (a[0] === b[0] && a[1] === b[1]) return;
+      this.result.tracks.push({ a, b, layer: layer ? 'B.Cu' : 'F.Cu', net, width: trackWidth });
+      this.occupyTrack(a, b, layer, net);
     };
     addTrack(point(from), this.boardPoint(path[0]), this.back(path[0]));
     let start = path[0];
     let last = start;
     let direction: number | undefined;
     for (const index of path) {
-      this.occupy(index, net, 2);
       if (index === last) continue;
       const change = this.back(index) !== this.back(last);
       const vector = index - last;
@@ -244,9 +412,7 @@ class Router {
         start = last;
       }
       if (change) {
-        this.result.vias.push({ at: this.boardPoint(last), net });
-        this.occupy(last, net, 3);
-        this.occupy(index, net, 3);
+        this.occupyVia(last, net);
         start = index;
         direction = undefined;
       } else {
@@ -278,12 +444,17 @@ class Router {
       const succeeded = alternatives.some(source => {
         for (const [startLayer, endLayer] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
           if ((startLayer && !source.through) || (endLayer && !target.through)) continue;
-          const start = this.padCell(source, startLayer);
-          const end = this.padCell(target, endLayer);
-          const candidate = this.path(start, end, net);
-          if (!candidate) continue;
-          this.record(candidate, source, target, net);
-          return true;
+          const starts = this.endpoints(source, startLayer, net);
+          const ends = this.endpoints(target, endLayer, net);
+          const excluded = new Set<number>();
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const candidate = this.path(starts, ends, net, excluded);
+            if (!candidate) break;
+            const conflict = this.conflictingVia(candidate);
+            if (conflict !== undefined) { excluded.add(conflict); continue; }
+            this.record(candidate, source, target, net);
+            return true;
+          }
         }
         return false;
       });

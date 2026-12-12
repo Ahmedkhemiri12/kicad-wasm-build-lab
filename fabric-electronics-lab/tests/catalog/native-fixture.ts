@@ -124,10 +124,24 @@ export class PinnedLibraries {
     return ['symbol', symbol[1], ...inherited.filter(item => !overrides.has(identity(item))), ...childFields];
   }
 
-  async footprint(part: CatalogPart): Promise<Node[]> {
-    const [library, shortName] = part.footprint_ref.split(':');
+  async assetBytes(url: string): Promise<Buffer> {
+    const source = this.cache.get(url);
+    const identity = this.assets.get(url);
+    assert(source && identity, 'Unknown pinned library asset: ' + url);
+    const bytes = Buffer.from(await source);
+    assert.equal(sha256(bytes), identity.sha256, 'Pinned library byte copy changed digest');
+    return bytes;
+  }
+
+  async footprintByRef(reference: string): Promise<Node[]> {
+    const [library, shortName] = reference.split(':');
     const root = parse(await this.read('footprints', library + '.pretty/' + shortName + '.kicad_mod'));
-    assert(root[0] === 'footprint' && decoded(root[1]) === shortName, 'Pinned footprint identity: ' + part.footprint_ref);
+    assert(root[0] === 'footprint' && decoded(root[1]) === shortName, 'Pinned footprint identity: ' + reference);
+    return root;
+  }
+
+  async footprint(part: CatalogPart): Promise<Node[]> {
+    const root = await this.footprintByRef(part.footprint_ref);
     const models = children(root, 'model').map(node => decoded(node[1]).split('/').slice(1).join('/'));
     assert(models.includes(part.step_model), part.footprint_ref + ' does not reference ' + part.step_model);
     return root;

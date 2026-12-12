@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import { enclosureSchema } from '../../src/mcad/clearance.js';
 import { MechanicalReview, migrateMechanicalReview } from '../../src/mcad/review.js';
 import { hashBytes } from '../../src/worker/formats.js';
 import { snapshotToolchain, VerificationWorker } from '../../src/worker/worker.js';
+import { boardName as boardPath, boardReview, readBenchmark } from '../benchmark/native.js';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'E6 acceptance runs only in GitHub Actions');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
@@ -22,8 +23,6 @@ const {
 assert(DATABASE_URL && E5_BENCHMARK_DIR && E5_E6_EVIDENCE && E6_OCP_VENV &&
   NATIVE_KICAD_APP_RUN && NATIVE_KICAD_BIN_SHA256);
 const projectName = 'fab-r4-ctrl-v1';
-const boardPath = 'fab-r4.kicad_pcb';
-const schematicPath = 'fab-r4.kicad_sch';
 const negativeModel = 'models/e6-unavailable-test-capacitor.step';
 const tallModel = 'models/e6-controlled-15mm-capacitor.step';
 const tallCapacitor = {
@@ -80,18 +79,6 @@ function replaceBoard(inputs: readonly FileInput[], source: string): FileInput[]
   return inputs.map(file => file.path === boardPath ? { path: boardPath, bytes: Buffer.from(source) } : file);
 }
 
-async function readBenchmark() {
-  const fileNames = await readdir(E5_BENCHMARK_DIR!, { encoding: 'utf8', recursive: true, withFileTypes: true });
-  const eligible = fileNames.filter(entry => entry.isFile()).map(entry => {
-    const parent = entry.parentPath ?? entry.path;
-    const full = join(parent, entry.name);
-    return full.slice(resolve(E5_BENCHMARK_DIR!).length + 1).replaceAll('\\', '/');
-  }).filter(path => /\.kicad_(pcb|sch|pro|dru|mod|sym|wks)$/i.test(path) || /^models\/.+\.step$/i.test(path));
-  assert(eligible.includes(boardPath) && eligible.includes(schematicPath));
-  assert(eligible.some(file => file.startsWith('models/')), 'Actual fab-r4 model assets are required');
-  return Promise.all(eligible.sort().map(async path => ({ path, bytes: await readFile(join(E5_BENCHMARK_DIR!, path)) })));
-}
-
 const scratch = await mkdtemp(join(tmpdir(), 'fabric-e6-qualification-'));
 const schema = 'e6_receipt_' + randomUUID().replaceAll('-', '');
 const admin = new Pool({ connectionString: DATABASE_URL });
@@ -108,8 +95,8 @@ try {
   const projects = new ProjectService(pool, store, snapshotToolchain);
   const reviewer: Principal = { userId: 'fab-r4-mechanical-reviewer', tenantId: 'fab-r4-ci', jti: randomUUID(),
     issuer: 'fab-r4-ci', expiresAt: Math.floor(Date.now() / 1000) + 3600 };
-  const project = await projects.createProject(reviewer, projectName, 'private', 'pending_ee_review');
-  assert.equal(project.design_review_status, 'pending_ee_review');
+  const project = await projects.createProject(reviewer, projectName, 'private', boardReview);
+  assert.equal(project.design_review_status, boardReview);
   outcome.evidence.project = { id: project.id, name: project.name, design_review_status: project.design_review_status };
   const worker = await VerificationWorker.create({ db: pool, store,
     getSnapshot: id => projects.getSnapshot(project.id, id),
@@ -121,14 +108,17 @@ try {
   const review = new MechanicalReview({ db: pool, store, projects,
     pythonVenv: E6_OCP_VENV, nativeBinarySha256: NATIVE_KICAD_BIN_SHA256, fixture });
 
-  const original = await readBenchmark();
+  const benchmark = await readBenchmark(E5_BENCHMARK_DIR);
+  const original = benchmark.files;
+  assert(benchmark.trustedStepModels.size > 0, 'Actual fab-r4 model assets are required');
   const board = original.find(file => file.path === boardPath)!.bytes.toString('utf8');
-  const createSnapshot = (parent: Snapshot | null, files: readonly FileInput[]) =>
+  const createSnapshot = (parent: Snapshot | null, files: readonly FileInput[], addition?: FileInput) =>
     withProjectLock(pool!, project.id, db => projects.createSnapshot(db, project.id, reviewer.userId, {
       parentId: parent?.id ?? null,
       files,
-      trustedStepModels: new Map(files.filter(file => file.path.startsWith('models/'))
-        .map(file => [file.path, hashBytes(file.bytes)])),
+      trustedStepModels: !parent ? benchmark.trustedStepModels :
+        addition ? new Map([[addition.path, hashBytes(addition.bytes)]]) : undefined,
+      trustedProjectLibraries: !parent ? benchmark.trustedProjectLibraries : undefined,
     }));
 
   async function qualify(snapshot: Snapshot, label: string) {
@@ -179,10 +169,11 @@ try {
   outcome.evidence.negativeFixture = { reference: 'C1', type: 'independently authored nominal mechanical body',
     ...tallCapacitor, stepSha256: hashBytes(intentionalModel) };
   const shifted = adjustY(board, parsedFixture.usbCutout.reference, 2);
+  const obstruction = { path: tallModel, bytes: intentionalModel };
   const rev2 = await createSnapshot(rev1, [
     ...replaceBoard(original, replaceModel(shifted, 'C1', tallModel)),
-    { path: tallModel, bytes: intentionalModel },
-  ]);
+    obstruction,
+  ], obstruction);
   const second = await qualify(rev2, 'rev2-rejected');
   assert.equal(second.proposed.details.baselineSnapshotSha256, rev1.manifestSha256);
   const moved = second.diff.details.moved as { reference: string; deltaXYMm: number[] }[];
@@ -207,7 +198,7 @@ try {
 
   // Restore the approved lower part and retain the rejected model bytes as an
   // unreferenced asset so content lineage records a distinct corrected revision.
-  const rev3 = await createSnapshot(rev2, [...original, { path: tallModel, bytes: intentionalModel }]);
+  const rev3 = await createSnapshot(rev2, [...original, obstruction]);
   assert.notEqual(rev3.manifestSha256, rev1.manifestSha256);
   const third = await qualify(rev3, 'rev3');
   assert.equal(third.proposed.details.parentSnapshotSha256, rev2.manifestSha256);
@@ -242,7 +233,7 @@ try {
 
   const history = await review.history(reviewer, project.id);
   const { project: persistedProject } = await requireProject(pool, reviewer, project.id);
-  assert.equal(persistedProject.design_review_status, 'pending_ee_review');
+  assert.equal(persistedProject.design_review_status, boardReview);
   assert.deepEqual(history.entries.map(event => event.kind),
     ['accepted', 'rejected', 'accepted', 'rejected'].flatMap(decision => ['proposed', 'diffed', 'checked', decision]));
   assert.equal(history.accepted?.eventSha256, accepted3.eventSha256);

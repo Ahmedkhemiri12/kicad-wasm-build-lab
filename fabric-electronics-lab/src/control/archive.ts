@@ -13,16 +13,17 @@ const extension = /\.kicad_(pcb|sch|pro|dru|mod|sym|wks)$/i;
 const reserved = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 export type FileInput = { path: string; bytes: Buffer };
 export const trustedStepModelPath = /^models\/[A-Za-z0-9][A-Za-z0-9._-]{0,112}\.step$/;
+export const trustedProjectLibraryPath = /^(?:(?:sym|fp)-lib-table|libraries\/symbols\/(?:[A-Za-z0-9][A-Za-z0-9._-]*\.kicad_symdir\/)?[A-Za-z0-9][A-Za-z0-9._+-]*\.kicad_sym|libraries\/footprints\/[A-Za-z0-9][A-Za-z0-9._-]*\.pretty\/[A-Za-z0-9][A-Za-z0-9._,-]*\.kicad_mod)$/;
 
-export function validatePath(path: unknown, directory = false, trustedStep = false): string {
+export function validatePath(path: unknown, directory = false, trustedInternal = false): string {
   if (typeof path !== 'string' || !path || path.length > 200) throw new HttpError(400, 'invalid_archive_path');
+  if (trustedInternal && (trustedStepModelPath.test(path) || trustedProjectLibraryPath.test(path))) return path;
   const segments = path.split('/');
   if (segments.length > 16 || segments.some(segment =>
     !/^[A-Za-z0-9][A-Za-z0-9._ -]{0,119}$/.test(segment) || /[ .]$/.test(segment) || reserved.test(segment))) {
     throw new HttpError(400, 'invalid_archive_path');
   }
-  if (!directory && !extension.test(path) && !(trustedStep && trustedStepModelPath.test(path)))
-    throw new HttpError(400, 'disallowed_archive_extension');
+  if (!directory && !extension.test(path)) throw new HttpError(400, 'disallowed_archive_extension');
   return path;
 }
 

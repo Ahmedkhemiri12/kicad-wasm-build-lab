@@ -43,7 +43,7 @@ const motor = (ref: string, part: string, at: Position, pins: PinMap) => placeme
 const flag = (ref: string, sheet: SheetName, signal: string) => placement(ref, 'flag', sheet, { 1: signal });
 
 export const placementPlan: Placement[] = [
-  power('J2', 'terminal', [65, 5, 180], two('DC_IN_RAW', 'GND')),
+  power('J2', 'terminal', [69.5, 5, 180], two('DC_IN_RAW', 'GND')),
   power('D1', 'reverse', [66, 12], two('VM24', 'DC_IN_RAW')),
   power('D2', 'tvs', [74, 16, 90], two('VM24', 'GND')),
   power('C1', 'bulk', [65, 20], two('VM24', 'GND')),
@@ -101,11 +101,11 @@ export const placementPlan: Placement[] = [
   mcu('C11', 'c10u', [20, 36, 90], two('V3V3', 'GND')),
   mcu('SW1', 'switch', [12, 39], two('MCU_EN', 'GND')),
   mcu('SW2', 'switch', [12, 47], two('MCU_BOOT', 'GND')),
-  mcu('J3', 'header', [2.4, 33, 270], { 1: 'GND', 2: 'V3V3', 3: 'UART_TX', 4: 'UART_RX' }),
+  mcu('J3', 'header', [3.4, 33.3], { 1: 'GND', 2: 'V3V3', 3: 'UART_TX', 4: 'UART_RX' }),
   mcu('R14', 'r1k', [46, 47], two('STATUS_LED', 'STATUS_ANODE')),
-  mcu('D4', 'greenLed', [48, 51], two('GND', 'STATUS_ANODE')),
+  mcu('D4', 'greenLed', [45, 50.9], two('GND', 'STATUS_ANODE')),
   mcu('R15', 'r1k', [47, 54], two('V3V3', 'POWER_ANODE')),
-  mcu('D5', 'redLed', [54, 51], two('GND', 'POWER_ANODE')),
+  mcu('D5', 'redLed', [58.7, 53], two('GND', 'POWER_ANODE')),
 
   motor('U5', 'and', [33, 23], {
     1: 'M1_PWM', 2: 'ESTOP_ENABLE', 3: 'M1_ENABLED',
@@ -123,27 +123,27 @@ export const placementPlan: Placement[] = [
   motor('C13', 'c100n', [22, 23, 90], two('V5', 'GND')),
   motor('C14', 'c100n', [49, 21, 90], two('V5', 'GND')),
 
-  safety('J8', 'header', [16, 51], { 1: 'V3V3', 2: 'GND', 3: 'I2C_SDA', 4: 'I2C_SCL' }),
+  safety('J8', 'header', [76.7, 20.0], { 1: 'V3V3', 2: 'GND', 3: 'I2C_SDA', 4: 'I2C_SCL' }),
   safety('R17', 'r4k7', [23, 46, 90], two('V3V3', 'I2C_SDA')),
   safety('R18', 'r4k7', [25, 46, 90], two('V3V3', 'I2C_SCL')),
-  safety('J9', 'header', [42, 44, 90], { 1: 'GND', 2: 'LIMIT_A_RAW', 3: 'GND', 4: 'LIMIT_B_RAW' }),
+  safety('J9', 'header', [63.0, 50.4, 90], { 1: 'GND', 2: 'LIMIT_A_RAW', 3: 'GND', 4: 'LIMIT_B_RAW' }),
   safety('R51', 'r10k', [46, 32], two('LIMIT_A_RAW', 'LIMIT_A_FILTERED')),
   safety('R52', 'r10k', [49, 32, 90], two('V3V3', 'LIMIT_A_RAW')),
   safety('C21', 'c100n', [46, 35], two('LIMIT_A_FILTERED', 'GND')),
   safety('R53', 'r10k', [46, 38], two('LIMIT_B_RAW', 'LIMIT_B_FILTERED')),
   safety('R54', 'r10k', [49, 38, 90], two('V3V3', 'LIMIT_B_RAW')),
   safety('C22', 'c100n', [49, 42], two('LIMIT_B_FILTERED', 'GND')),
-  safety('J10', 'header', [53, 28, 90], {
+  safety('J10', 'header', [49, 24], {
     1: 'V3V3', 2: 'ESTOP_ENABLE', 3: 'GND', 4: 'GND',
   }),
   safety('R55', 'r51', [55, 29, 90], two('ESTOP_ENABLE', 'GND')),
 ];
 
 for (let channel = 1; channel <= 4; channel++) {
-  const x = 12 + (channel - 1) * 13.2;
+  const x = 13 + (channel - 1) * 13.2;
   const output = 'M' + channel;
   placementPlan.push(
-    motor('J' + (channel + 3), 'terminal', [x + 2.54, 4.5, 180], two('VM24', output + '_DRAIN')),
+    motor('J' + (channel + 3), 'terminal', [x + 1.75, 4.5, 180], two('VM24', output + '_DRAIN')),
     motor('D' + (channel + 10), 'flyback', [x, 9.5], two('VM24', output + '_DRAIN')),
     motor('Q' + channel, 'mos', [x, 13], { 1: output + '_GATE', 2: output + '_SOURCE', 3: output + '_DRAIN' }),
     motor('R' + (channel + 30), 'r220', [x - 3.5, 13], two(output + '_DRIVER', output + '_GATE')),

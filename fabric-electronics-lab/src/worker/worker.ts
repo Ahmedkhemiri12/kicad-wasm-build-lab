@@ -10,6 +10,7 @@ import { makeVisualDiff } from './design-review.js';
 import { defaultTimeoutMs, makeWorkspace, maxOutputBytes, memoryBytes, NativeSandbox, removeWorkspace } from './sandbox.js';
 import type { CommandReceipt, Workspace } from './sandbox.js';
 import { makeSpiceAnalysis, parseSpiceAnalysis, type SpiceAnalysis } from './spice.js';
+import { trustedProjectLibraryPath } from '../control/archive.js';
 
 export const toolchain = 'kicad-cli/10.0.7';
 export const snapshotToolchain = 'kicad-native-10.0.7';
@@ -40,6 +41,7 @@ const maxInputFiles = 256;
 const maxOutputFiles = 128;
 
 function safePath(value: string) {
+  if (typeof value === 'string' && value.length <= 200 && trustedProjectLibraryPath.test(value)) return value;
   if (typeof value !== 'string' || value.length > 240 ||
     !value.split('/').every(part => /^[a-zA-Z0-9_][a-zA-Z0-9_. -]{0,127}$/.test(part) &&
     !part.endsWith('.') && !part.endsWith(' '))) {
