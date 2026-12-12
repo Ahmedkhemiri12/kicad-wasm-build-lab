@@ -390,6 +390,17 @@ function boardFootprint(item: Placement): List {
   const settings = new Set(['version', 'generator', 'generator_version', 'at', 'path', 'uuid', 'property', 'model', 'layer']);
   const children = binding.footprint.slice(2).filter((node): node is List => Array.isArray(node) &&
     !settings.has(text(node[0]))).map((child, index) => withUuid(child, item.ref + '/' + index));
+  // KiCad stores an embedded footprint zone in board coordinates. The
+  // standalone footprint library retains its original local coordinates.
+  for (const embeddedZone of children.filter(child => child[0] === 'zone')) {
+    for (const polygon of fields(embeddedZone, 'polygon')) {
+      for (const point of fields(field(polygon, 'pts')!, 'xy')) {
+        const px = Number(text(point[1])), py = Number(text(point[2]));
+        point[1] = round(x + px * Math.cos(rotation) + py * Math.sin(rotation));
+        point[2] = round(y - px * Math.sin(rotation) + py * Math.cos(rotation));
+      }
+    }
+  }
   for (const pad of children.filter(child => child[0] === 'pad')) {
     const number = text(pad[1]);
     const glue = item.pins[number];
@@ -405,9 +416,11 @@ function boardFootprint(item: Placement): List {
     const halfWidth = Math.abs(Math.cos(padTheta) * halfX) + Math.abs(Math.sin(padTheta) * halfY);
     const halfHeight = Math.abs(Math.sin(padTheta) * halfX) + Math.abs(Math.cos(padTheta) * halfY);
     const through = text(pad[2]) !== 'smd';
-    if (glue) pad.push(['net', quote(glue)]);
+    const layers = field(pad, 'layers')?.slice(1).map(text) ?? [];
+    const copper = layers.includes('F.Cu') || layers.includes('*.Cu');
+    if (glue && (copper || through)) pad.push(['net', quote(glue)]);
     if (!field(pad, 'uuid')) pad.push(['uuid', uuid('pcb-pad/' + item.ref + '/' + hasPadCount)]);
-    placementSites.push({ ref: item.ref, number, x: worldX, y: worldY, halfWidth, halfHeight,
+    if (copper || through) placementSites.push({ ref: item.ref, number, x: worldX, y: worldY, halfWidth, halfHeight,
       through, net: glue ? netCodes.get(glue)! : 0 });
     hasPadCount++;
   }
@@ -455,7 +468,7 @@ console.log('Routing ' + placementSites.length + ' pad sites on ' + designNets.l
 const route = routeBoard(dimensions.width, dimensions.height, placementSites,
   [...holes.map(hole => ({ ...hole, radius: hole.keepout / 2 + 0.18 })),
     { x: 34, y: 51.375, radius: 0, halfWidth: 24.18, halfHeight: 3.805 }],
-  ['USB_D_P', 'USB_D_N', 'BUCK_EN', 'BUCK_SW', 'BUCK_BOOT', 'BUCK_FB', 'VM24', 'V5', 'V3V3'].map(name => netCodes.get(name)!),
+  ['USB_D_P', 'USB_D_N', 'VM24', 'BUCK_EN', 'M1_PWM', 'BUCK_SW', 'BUCK_BOOT', 'BUCK_FB', 'V5', 'V3V3'].map(name => netCodes.get(name)!),
   netCodes.get('GND')!);
 const paths: List[] = [
   ...route.tracks.map((track, i): List => ['segment', point('start', track.a), point('end', track.b), ['width', round(track.width)],
@@ -483,12 +496,12 @@ const silk: List[] = [
   ['gr_text', quote('FAB-R4 R1'), ['at', '17', '52.8', '0'], layer('F.SilkS'), ['uuid', uuid('silk/design')],
     ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]],
   ...[['+24V', 69, 10.1], ['GND', 65, 10.1], ['M1', 12, 1.5], ['M2', 25.2, 1.5], ['M3', 38.4, 1.5], ['M4', 51.6, 1.5],
-    ['ESTOP NC', 54.9, 20.5], ['I2C', 22, 53.6]].map(([label, x, y]): List => [
+    ['ESTOP NC', 54.9, 20.5], ['I2C', 74.5, 29.3]].map(([label, x, y]): List => [
     'gr_text', quote(String(label)), ['at', String(x), String(y), '0'], layer('F.SilkS'), ['uuid', uuid('silk/' + label)],
     ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]]),
 ];
 const silkConflicts = positionSilkReferences(footprints, silk, placementSites, dimensions.width, dimensions.height,
-  holes.map(hole => box(hole.x, hole.y, hole.drill / 2 + 0.1, hole.drill / 2 + 0.1)));
+  holes.map(hole => box(hole.x, hole.y, hole.drill / 2 + 0.1, hole.drill / 2 + 0.1)), new Map<string, Point>([['R1', [59.5, 15.75]]]));
 const stackup = [
   '(setup (stackup',
   '(layer "F.SilkS" (type "Top Silk Screen")) (layer "F.Paste" (type "Top Solder Paste"))',

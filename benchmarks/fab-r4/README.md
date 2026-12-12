@@ -17,6 +17,8 @@ The hosted generator can use the same pinned GitLab library objects through a bo
 
 The bench SPICE checks use the native netlist endpoints for R51/C21 and R8/R9. The first is a driven 10 kΩ / 100 nF RC path. The second scales 24 V to 4.0 V at TP1 and ends at a test pad.
 
+The fixture retains exact upstream bytes for its two board-specific footprint variants. The local ESP32-S3 profile describes the four physical zone layers, and the USB-C profile trims ink outside the routed west edge. Catalog coordinates, pad geometry and STEP files stay tied to the listed packages. The copied and adapted footprint library assets follow the KiCad library license. [KiCad library license](https://www.kicad.org/libraries/license/)
+
 The 0.20 mm minimum board drill retains the ESP32-S3 stock ground pad plating and stays above the published 0.15 mm multilayer drill minimum. The custom routed-via rule still requires 0.30 mm drills and 0.60 mm diameter.
 
 The review must assess buck compensation and transient response, regulator thermal performance, motor current limits, antenna and USB layout, switching waveforms, and the suitability of the stop circuit for any intended machine. The candidate 15 mm bulk capacitor is a mechanical comparison part, and electrical review must account for its different capacitance.

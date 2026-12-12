@@ -60,7 +60,7 @@ for (let dx = -20; dx <= 20; dx++) {
 offsets.sort(([ax, ay], [bx, by]) => Math.hypot(ax, ay) - Math.hypot(bx, by) || ay - by || ax - bx);
 
 export function positionSilkReferences(footprints: readonly Node[][], legend: readonly Node[][], sites: readonly PadSite[],
-  boardWidth: number, boardHeight: number, holes: readonly Box[]) {
+  boardWidth: number, boardHeight: number, holes: readonly Box[], preferred: ReadonlyMap<string, Point>) {
   const obstacles = [...holes, ...footprints.flatMap(stockInk),
     ...sites.map(pad => box(pad.x, pad.y, pad.halfWidth + 0.1, pad.halfHeight + 0.1))];
   const conflicts: string[] = [];
@@ -71,11 +71,12 @@ export function positionSilkReferences(footprints: readonly Node[][], legend: re
     }),
     ...legend.map(ref => ({ ref, label: JSON.parse(String(ref[1])) as string,
       toBoard: (position: Point) => position, toLocal: (position: Point) => position })),
-  ].sort((a, b) => b.label.length - a.label.length || a.label.localeCompare(b.label));
+  ].sort((a, b) => Number(preferred.has(b.label)) - Number(preferred.has(a.label)) ||
+    b.label.length - a.label.length || a.label.localeCompare(b.label));
 
   for (const { ref, label, toBoard, toLocal } of labels) {
     const place = record(ref, 'at')!;
-    const [x, y] = toBoard(xyz(place));
+    const [x, y] = preferred.get(label) ?? toBoard(xyz(place));
     const sizes = record(record(record(ref, 'effects')!, 'font')!, 'size')!;
     const halfWidth = Math.max(0.5, label.length * 0.41 * number(sizes[1]));
     const halfHeight = Math.max(0.55, number(sizes[2]) * 0.59);

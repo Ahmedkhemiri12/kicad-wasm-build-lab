@@ -449,7 +449,7 @@ class Router {
     return true;
   }
 
-  connect(points: PadSite[], net: number) {
+  connect(points: PadSite[], net: number, alternates = 4) {
     if (points.length < 2) return;
     // The first listed pin can be a dense package's buried pad. Start the
     // tree from the usable pin with the most ways to enter either layer.
@@ -471,7 +471,7 @@ class Router {
         }
       }
       const [target] = detached.splice(targetIndex, 1);
-      const alternatives = [...connected].sort((a, b) => distance(a, target) - distance(b, target)).slice(0, 4);
+      const alternatives = [...connected].sort((a, b) => distance(a, target) - distance(b, target)).slice(0, alternates);
       const succeeded = alternatives.some(source => {
         for (const [startLayer, endLayer] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
           if ((startLayer && !source.through) || (endLayer && !target.through)) continue;
@@ -517,28 +517,33 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
     const delta = ranking(a) - ranking(b);
     return Number.isNaN(delta) || delta === 0 ? span(first) - span(next) || a - b : delta;
   });
-  const attempt = (ordered: typeof nets, taps: ReadonlySet<PadSite> = new Set()) => {
+  const attempt = (ordered: typeof nets, taps: ReadonlySet<PadSite> = new Set(), retryNets: ReadonlySet<number> = new Set()) => {
     const router = new Router(width, height, keepouts, pads);
     const planeStubs = new Set([...taps].filter(site => site.net === groundPlaneNet && router.tapGroundPlane(site)));
-    for (const [net, sites] of ordered) router.connect(sites.filter(site => !planeStubs.has(site)), net);
+    for (const [net, sites] of ordered) router.connect(sites.filter(site => !planeStubs.has(site)), net,
+      retryNets.has(net) ? 8 : 4);
     return { result: router.result, missedSites: router.missedSites };
   };
   let best = attempt(nets);
   let latest = best;
   const taps = new Set([...latest.missedSites].filter(site => !site.through && site.net === groundPlaneNet));
-  const inspectedOrders = new Set([nets.map(([net]) => net).join(',') + '/taps=']);
+  const inspectedOrders = new Set([nets.map(([net]) => net).join(',') + '/taps=/retry=']);
+  const earliestNets = priorityNets.slice(0, 2);
   for (let retry = 0; retry < 2 && best.result.incomplete.length; retry++) {
     const missed = new Set(latest.result.incomplete.map(item => item.net));
     const priority = ([net, sites]: typeof nets[number]) => {
-      if (retry === 1 && missed.has(net) && sites.length <= 6) return 0;
-      if (priorityNets.includes(net)) return 1;
-      return missed.has(net) ? 2 : 3;
+      if (earliestNets.includes(net)) return 0;
+      const designated = priorityNets.includes(net);
+      if (retry === 1 && missed.has(net) && (designated || sites.length <= 6)) return 1;
+      if (designated) return 2;
+      return missed.has(net) ? 3 : 4;
     };
     const reordered = nets.slice().sort((a, b) => priority(a) - priority(b));
-    const signature = reordered.map(([net]) => net).join(',') + '/taps=' + [...taps].map(site => pads.indexOf(site)).join(',');
+    const signature = reordered.map(([net]) => net).join(',') + '/taps=' + [...taps].map(site => pads.indexOf(site)).join(',') +
+      '/retry=' + [...missed].join(',');
     if (inspectedOrders.has(signature)) continue;
     inspectedOrders.add(signature);
-    latest = attempt(reordered, taps);
+    latest = attempt(reordered, taps, missed);
     if (latest.result.incomplete.length < best.result.incomplete.length) best = latest;
     for (const site of latest.missedSites) if (!site.through && site.net === groundPlaneNet) taps.add(site);
   }
