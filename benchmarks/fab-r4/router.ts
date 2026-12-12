@@ -41,7 +41,7 @@ const viaRadius = 0.31;
 const trackSpacing = trackWidth + routeClearance;
 const viaTrackSpacing = viaRadius + trackWidth / 2 + routeClearance;
 const viaSpacing = viaRadius * 2 + routeClearance;
-const maxPlaneStub = 4;
+const maxLocalEscape = 4;
 
 class Queue {
   private entries: Position[] = [];
@@ -143,6 +143,7 @@ class Router {
   private readonly score: Float64Array;
   private readonly previous: Int32Array;
   private readonly visited: Uint32Array;
+  private readonly signalEscapes = new Map<PadSite, number>();
   private generation = 0;
   readonly missedSites = new Set<PadSite>();
   readonly result: RouteResult = { tracks: [], vias: [], incomplete: [] };
@@ -363,6 +364,10 @@ class Router {
   }
 
   private endpoints(pad: PadSite, layer: number, net: number) {
+    if (layer && !pad.through) {
+      const via = this.signalEscapes.get(pad);
+      return via === undefined ? [] : [via + this.plane];
+    }
     const origin = point(pad);
     const x0 = Math.round(origin[0] / grid), y0 = Math.round(origin[1] / grid);
     const trackLayer = layer ? 'B.Cu' : 'F.Cu';
@@ -428,25 +433,38 @@ class Router {
     addTrack(this.boardPoint(last), to, this.back(last));
   }
 
-  tapGroundPlane(pad: PadSite) {
-    if (pad.through) return false;
+  private localViaEscape(pad: PadSite) {
+    if (pad.through) return undefined;
     const net = pad.net;
     const origin = point(pad);
     const starts = this.endpoints(pad, 0, net);
-    if (!starts.length) return false;
+    if (!starts.length) return undefined;
     const ends: number[] = [];
-    this.forBounds(origin, origin, maxPlaneStub, (x, y) => {
-      if (sq(x * grid - origin[0]) + sq(y * grid - origin[1]) <= sq(maxPlaneStub) && this.canDropVia(x, y, net))
+    this.forBounds(origin, origin, maxLocalEscape, (x, y) => {
+      if (sq(x * grid - origin[0]) + sq(y * grid - origin[1]) <= sq(maxLocalEscape) && this.canDropVia(x, y, net))
         ends.push(this.cell(x, y, 0));
     });
-    const path = this.path(starts, ends, net, new Set(), (maxPlaneStub - grid * 2) / grid);
-    if (!path) return false;
+    const path = this.path(starts, ends, net, new Set(), (maxLocalEscape - grid * 2) / grid);
+    if (!path) return undefined;
     const landing = path[path.length - 1];
     this.record(path, origin, this.boardPoint(landing), net);
+    this.occupyVia(landing, net);
+    return landing;
+  }
+
+  tapGroundPlane(pad: PadSite) {
     // The F↔B plated via passes through In1.Cu. KiCad's signed refill and
     // connectivity check must still establish contact with the actual plane.
-    this.occupyVia(landing, net);
-    return true;
+    return this.localViaEscape(pad) !== undefined;
+  }
+
+  escapeSignal(pad: PadSite) {
+    const landing = this.localViaEscape(pad);
+    if (landing !== undefined) this.signalEscapes.set(pad, landing);
+  }
+
+  private contact(pad: PadSite, cell: number) {
+    return this.back(cell) && !pad.through ? this.boardPoint(cell) : point(pad);
   }
 
   connect(points: PadSite[], net: number, alternates = 4) {
@@ -454,7 +472,7 @@ class Router {
     // The first listed pin can be a dense package's buried pad. Start the
     // tree from the usable pin with the most ways to enter either layer.
     const seed = points.map((pad, index) => ({ index, anchors: this.endpoints(pad, 0, net).length +
-      (pad.through ? this.endpoints(pad, 1, net).length : 0) }))
+      this.endpoints(pad, 1, net).length }))
       .sort((a, b) => b.anchors - a.anchors || a.index - b.index)[0];
     const connected = [points[seed.index]];
     const detached = points.filter((_pad, index) => index !== seed.index);
@@ -474,7 +492,6 @@ class Router {
       const alternatives = [...connected].sort((a, b) => distance(a, target) - distance(b, target)).slice(0, alternates);
       const succeeded = alternatives.some(source => {
         for (const [startLayer, endLayer] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-          if ((startLayer && !source.through) || (endLayer && !target.through)) continue;
           const starts = this.endpoints(source, startLayer, net);
           const ends = this.endpoints(target, endLayer, net);
           const excluded = new Set<number>();
@@ -483,7 +500,7 @@ class Router {
             if (!candidate) break;
             const conflict = this.conflictingVia(candidate);
             if (conflict !== undefined) { excluded.add(conflict); continue; }
-            this.record(candidate, point(source), point(target), net);
+            this.record(candidate, this.contact(source, candidate[0]), this.contact(target, candidate[candidate.length - 1]), net);
             return true;
           }
         }
@@ -517,9 +534,11 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
     const delta = ranking(a) - ranking(b);
     return Number.isNaN(delta) || delta === 0 ? span(first) - span(next) || a - b : delta;
   });
-  const attempt = (ordered: typeof nets, taps: ReadonlySet<PadSite> = new Set(), retryNets: ReadonlySet<number> = new Set()) => {
+  const attempt = (ordered: typeof nets, taps: ReadonlySet<PadSite> = new Set(), retryNets: ReadonlySet<number> = new Set(),
+    signalEscapes: PadSite[] = []) => {
     const router = new Router(width, height, keepouts, pads);
     const planeStubs = new Set([...taps].filter(site => site.net === groundPlaneNet && router.tapGroundPlane(site)));
+    for (const site of signalEscapes) router.escapeSignal(site);
     for (const [net, sites] of ordered) router.connect(sites.filter(site => !planeStubs.has(site)), net,
       retryNets.has(net) ? 8 : 4);
     return { result: router.result, missedSites: router.missedSites };
@@ -546,6 +565,24 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
     latest = attempt(reordered, taps, missed);
     if (latest.result.incomplete.length < best.result.incomplete.length) best = latest;
     for (const site of latest.missedSites) if (!site.through && site.net === groundPlaneNet) taps.add(site);
+  }
+  if (best.result.incomplete.length) {
+    const missed = new Set(best.result.incomplete.map(item => item.net));
+    const counts = new Map<string, number>();
+    for (const pad of pads) if (!pad.through) counts.set(pad.ref, (counts.get(pad.ref) ?? 0) + 1);
+    // Reserve a real escape on the other signal layer for blocked nets on
+    // dense packages. A stub is only an additional endpoint for the normal
+    // route and does not by itself count as a signal connection.
+    const candidates = pads.filter(site => missed.has(site.net) && site.net !== groundPlaneNet &&
+      !site.through && (counts.get(site.ref) ?? 0) >= 6);
+    const escapePads = [...candidates.filter(site => best.missedSites.has(site)),
+      ...candidates.filter(site => !best.missedSites.has(site))].slice(0, 12);
+    if (escapePads.length) {
+      const priority = (net: number) => earliestNets.includes(net) ? 0 : missed.has(net) ? 1 : 2;
+      const reordered = nets.slice().sort(([a], [b]) => priority(a) - priority(b));
+      const rescue = attempt(reordered, taps, missed, escapePads);
+      if (rescue.result.incomplete.length < best.result.incomplete.length) best = rescue;
+    }
   }
   return best.result;
 }

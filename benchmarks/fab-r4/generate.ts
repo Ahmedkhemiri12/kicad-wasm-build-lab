@@ -501,7 +501,7 @@ const silk: List[] = [
     ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]]),
 ];
 const silkConflicts = positionSilkReferences(footprints, silk, placementSites, dimensions.width, dimensions.height,
-  holes.map(hole => box(hole.x, hole.y, hole.drill / 2 + 0.1, hole.drill / 2 + 0.1)), new Map<string, Point>([['R1', [59.5, 15.75]]]));
+  holes.map(hole => box(hole.x, hole.y, hole.drill / 2 + 0.1, hole.drill / 2 + 0.1)), new Map<string, Point>([['R1', [59.5, 15.75]], ['U11', [51.25, 13.75]]]));
 const stackup = [
   '(setup (stackup',
   '(layer "F.SilkS" (type "Top Silk Screen")) (layer "F.Paste" (type "Top Solder Paste"))',
