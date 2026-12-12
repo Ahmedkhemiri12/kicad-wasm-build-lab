@@ -1,0 +1,157 @@
+name: Editor WASM feasibility
+
+on:
+  workflow_dispatch:
+
+# This harness is for the standard, free public-repository runner only.
+permissions:
+  contents: read
+
+concurrency:
+  group: editor-wasm-feasibility
+  cancel-in-progress: false
+
+jobs:
+  editor:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    env:
+      SOURCE_DIR: ${{ github.workspace }}/upstream
+      EVIDENCE_DIR: ${{ github.workspace }}/evidence
+      OUTPUT_DIR: ${{ github.workspace }}/artifacts/editor
+      UPSTREAM_COMMIT: ad61129194b6ab81250d13692797ca4657729373
+      DEBUG_BUILD: '0'
+      PARALLEL_JOBS: '2'
+      BUILD_3D_VIEWER: 'OFF'
+      KICAD_WASM_OPT: 'off'
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out this build harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Establish the build deadline
+        run: |
+          mkdir -p "$EVIDENCE_DIR" "$OUTPUT_DIR"
+          # Leave twenty minutes for receipts and bounded cache transfers.
+          echo "BUILD_DEADLINE_UNIX=$(( $(date +%s) + 330 * 60 ))" >> "$GITHUB_ENV"
+
+      - name: Acquire the pinned public source
+        timeout-minutes: 20
+        run: bash scripts/acquire-source.sh "$SOURCE_DIR" "$EVIDENCE_DIR"
+
+      - name: Prepare the disposable runner and Emscripten
+        timeout-minutes: 25
+        run: bash scripts/prepare-runner.sh "$SOURCE_DIR" "$EVIDENCE_DIR"
+
+      - name: Record the starting source and toolchain
+        run: python3 scripts/provenance.py "$SOURCE_DIR" "$EVIDENCE_DIR" before
+
+      - name: Restore exactly matching dependency outputs
+        id: dependency-cache
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            upstream/build-wasm/sysroot
+            upstream/build-wasm/stamps
+          key: deps-v1-ubuntu2204-ad61129194b6ab81250d13692797ca4657729373-em6.0.6-release-jspi-3doff-${{ hashFiles('scripts/prepare-runner.sh', 'scripts/build-editor.sh') }}
+
+      - name: Build dependencies, including the required geometry libraries
+        id: dependencies
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 330
+        run: |
+          remaining=$(( BUILD_DEADLINE_UNIX - $(date +%s) ))
+          test "$remaining" -gt 0
+          timeout --signal=TERM --kill-after=60s "${remaining}s" \
+            bash scripts/build-editor.sh "$SOURCE_DIR" "$EVIDENCE_DIR/dependencies" deps
+
+      - name: Check the dependency cache size
+        id: dependency-size
+        if: steps.dependency-cache.outputs.cache-hit != 'true' && steps.dependencies.outcome == 'success'
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root = Path(os.environ['SOURCE_DIR']) / 'build-wasm'
+          paths = [root / 'sysroot', root / 'stamps']
+          size = sum(p.stat().st_size for base in paths if base.exists()
+                     for p in base.rglob('*') if p.is_file() and not p.is_symlink())
+          allowed = all(p.is_dir() for p in paths) and size <= 4 * 1024**3
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f"allowed={'true' if allowed else 'false'}\n")
+          print(f'Dependency cache: {size} bytes; save allowed: {allowed}')
+          PY
+
+      - name: Save completed dependencies before compiling the editor
+        if: steps.dependency-size.outputs.allowed == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            upstream/build-wasm/sysroot
+            upstream/build-wasm/stamps
+          key: ${{ steps.dependency-cache.outputs.cache-primary-key }}
+
+      - name: Build the merged schematic and PCB editor
+        id: editor
+        timeout-minutes: 330
+        run: |
+          remaining=$(( BUILD_DEADLINE_UNIX - $(date +%s) ))
+          test "$remaining" -gt 0
+          timeout --signal=TERM --kill-after=60s "${remaining}s" \
+            bash scripts/build-editor.sh "$SOURCE_DIR" "$EVIDENCE_DIR/editor" editor
+
+      - name: Inventory the editor outputs
+        if: always()
+        run: python3 scripts/artifacts.py "$SOURCE_DIR" "$EVIDENCE_DIR"
+
+      - name: Record the final source and toolchain
+        if: always()
+        run: python3 scripts/provenance.py "$SOURCE_DIR" "$EVIDENCE_DIR" after
+
+      - name: Bound the result cache and publish the run summary
+        id: results
+        if: always()
+        env:
+          EDITOR_OUTCOME: ${{ steps.editor.outcome }}
+          RESULT_CACHE_KEY: editor-result-v1-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          paths = [Path(os.environ['OUTPUT_DIR']), Path(os.environ['EVIDENCE_DIR'])]
+          size = sum(p.stat().st_size for base in paths if base.exists()
+                     for p in base.rglob('*') if p.is_file() and not p.is_symlink())
+          allowed = size <= 1024**3 and any(p.exists() for p in paths)
+          key = os.environ['RESULT_CACHE_KEY']
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f"allowed={'true' if allowed else 'false'}\nkey={key}\n")
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write('## Editor-only build experiment\n\n')
+              out.write(f"- Editor step: **{os.environ['EDITOR_OUTCOME']}**.\n")
+              out.write('- Profile: release, two build workers, 3D viewer disabled, post-link wasm-opt disabled.\n')
+              out.write('- Scope: compilation and static output inventory; browser operation and native-file round trips remain separate checks.\n')
+              out.write(f'- Result bytes before cache compression: **{size}**.\n')
+              out.write(f"- Result cache eligible for saving: **{allowed}**. Inspect the following save step for its actual outcome.\n")
+              out.write(f'- Exact recovery cache key: `{key}`.\n')
+              out.write('- Results use the repository cache, with its default 10 GB eviction limit; this workflow does not upload billable account artifacts or increase storage limits.\n')
+              out.write('- Restore this exact result cache in a subsequent workflow before its normal cache expiry to recover the editor files and receipts.\n')
+          print(f'Result cache: {size} bytes; save allowed: {allowed}; key: {key}')
+          PY
+
+      - name: Preserve bounded outputs and evidence in the repository cache
+        if: always() && steps.results.outputs.allowed == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            artifacts/editor
+            evidence
+          key: ${{ steps.results.outputs.key }}

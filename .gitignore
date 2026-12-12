@@ -1,0 +1,5 @@
+upstream/
+evidence/
+artifacts/
+__pycache__/
+*.pyc
