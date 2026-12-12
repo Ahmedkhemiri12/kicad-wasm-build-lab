@@ -484,7 +484,7 @@ const route = routeBoard(dimensions.width, dimensions.height, placementSites,
     { pin: ['U3', '20'], at: [34.56, 27] },
     { pin: ['U6', '2'], at: [19.44, 18.36] },
     { pin: ['U5', '3'], at: [31.5, 21.24] },
-    { pin: ['U5', '13'], at: [33.48, 20.7], retryOnly: true },
+    { pin: ['U5', '13'], at: [33.48, 20.52], retryOnly: true },
   ]);
 const paths: List[] = [
   ...route.tracks.map((track, i): List => ['segment', point('start', track.a), point('end', track.b), ['width', round(track.width)],
