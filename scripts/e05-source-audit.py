@@ -24,7 +24,7 @@ for path in paths:
         continue
     for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
         for literal in pattern.findall(line):
-            url = literal.rstrip(".,;]" + chr(96))
+            url = literal.rstrip(".,;]`")
             try:
                 host = urlsplit(url).hostname
             except ValueError:

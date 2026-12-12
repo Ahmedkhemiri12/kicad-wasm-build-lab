@@ -103,6 +103,11 @@ jobs:
         run: |
           mkdir -p "$E05_EVIDENCE"
           cache="e05-evidence-v1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GATE}"
+          cp docs/e05-wire-protocol.md "$E05_EVIDENCE/"
+          (
+            cd "$E05_EVIDENCE"
+            find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -r -0 sha256sum > SHA256SUMS
+          )
           size=$(du -sb "$E05_EVIDENCE" | cut -f1)
           printf 'key=%s\nbytes=%s\n' "$cache" "$size" >> "$GITHUB_OUTPUT"
           if (( size <= 100 * 1024 * 1024 )); then echo 'allowed=true' >> "$GITHUB_OUTPUT"; fi
@@ -124,3 +129,12 @@ jobs:
         with:
           path: e05-evidence
           key: ${{ steps.evidence.outputs.key }}
+
+      - name: Publish the downloadable CI receipt
+        if: always() && steps.evidence.outputs.allowed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: e05-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}-gate-${{ matrix.gate }}
+          path: e05-evidence
+          if-no-files-found: error
+          retention-days: 7
