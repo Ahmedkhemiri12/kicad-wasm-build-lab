@@ -274,7 +274,7 @@ export async function gateA(ctx) {
     for (const fixture of files) {
       const record = { file: fixture.file };
       report.files.push(record);
-      report.stage = 'open-and-save ' + fixture.tool;
+      report.stage = 'open standalone fixture ' + fixture.tool;
       const writer = await ctx.newContext('chromium');
       let saved;
       try {
@@ -284,8 +284,10 @@ export async function gateA(ctx) {
         record.initial = { revision: initial.revision, sha256: sha256(initial.bytes), editor: initial.editor,
           model: inspectNative(initial.bytes, fixture) };
         await writer.page.screenshot({ path: join(evidence, fixture.tool + '-before.png') });
+        report.stage = 'edit standalone fixture ' + fixture.tool;
         record.ui = await editThroughUi(writer.page, fixture, record.initial.model);
         await writer.page.screenshot({ path: join(evidence, fixture.tool + '-edited.png') });
+        report.stage = 'save standalone fixture ' + fixture.tool;
         saved = await saveThroughUi(writer.page, fixture, initial.revision);
         record.saved = { revision: saved.revision, sha256: sha256(saved.bytes),
           model: inspectNative(saved.bytes, fixture) };
@@ -294,7 +296,9 @@ export async function gateA(ctx) {
         await writeFile(join(evidence, fixture.file), saved.bytes);
         await writer.page.screenshot({ path: join(evidence, fixture.tool + '-saved.png') });
       } catch (error) {
-        await writer.page.screenshot({ path: join(evidence, fixture.tool + '-save-failure.png'), timeout: 5000 }).catch(() => {});
+        const screenshot = fixture.tool + '-save-failure.png';
+        await writer.page.screenshot({ path: join(evidence, screenshot), timeout: 5000 })
+          .then(() => { record.failureScreenshot = screenshot; }, () => {});
         throw error;
       } finally {
         await writer.browser.close();
@@ -327,7 +331,9 @@ export async function gateA(ctx) {
           'Fresh WASM editor model must reflect the saved edit');
         await reader.page.screenshot({ path: join(evidence, fixture.tool + '-fresh.png') });
       } catch (error) {
-        await reader.page.screenshot({ path: join(evidence, fixture.tool + '-reload-failure.png'), timeout: 5000 }).catch(() => {});
+        const screenshot = fixture.tool + '-reload-failure.png';
+        await reader.page.screenshot({ path: join(evidence, screenshot), timeout: 5000 })
+          .then(() => { record.failureScreenshot = screenshot; }, () => {});
         throw error;
       } finally {
         await reader.browser.close();
