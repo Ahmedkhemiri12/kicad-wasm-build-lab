@@ -1,0 +1,475 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
+import { starterKit, type CatalogPart } from '../../fabric-electronics-lab/src/catalog/index.js';
+import { PinnedLibraries } from '../../fabric-electronics-lab/tests/catalog/native-fixture.js';
+import { copperLayers, dimensions, holes, placementPlan, sharedParts, sheets, spice,
+  type Placement, type SheetName } from './design.js';
+import { routeBoard, type PadSite, type Point } from './router.js';
+
+assert.equal(process.env.GITHUB_ACTIONS, 'true', 'The benchmark is generated on GitHub Actions');
+assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted', 'Use a GitHub-hosted runner');
+assert(process.argv[2], 'Provide the benchmark output directory');
+const out = resolve(process.argv[2]);
+await mkdir(join(out, 'models'), { recursive: true });
+
+type Node = string | Node[];
+type List = Node[];
+interface Kit {
+  tag: string;
+  parts: (CatalogPart & { key: string })[];
+}
+interface Asset {
+  source: string;
+  sha256: string;
+  bytes: number;
+}
+interface BoundPart {
+  catalog: CatalogPart | null;
+  symbolRef: string;
+  symbol: List;
+  footprintRef?: string;
+  footprint?: List;
+}
+const version = '10.0.7';
+const basenameNative = 'fab-r4';
+const benchId = 'fab-r4-ctrl-v1';
+const kit = JSON.parse(await readFile(new URL('../../fabric-electronics-lab/src/catalog/fab-r4-kit.json', import.meta.url), 'utf8')) as Kit;
+const auth = new PinnedLibraries();
+const libraryFiles: Record<string, Asset> = {};
+const byId = new Map(starterKit.parts.map(part => [part.id, part]));
+const wantedParts = new Map<string, CatalogPart>([
+  ...kit.parts.map(part => [part.key, part] as const),
+  ...Object.entries(sharedParts).map(([key, id]) => [key, byId.get(id)!] as const),
+]);
+const quote = (item: string) => JSON.stringify(item);
+const text = (value: Node | undefined) => {
+  assert.equal(typeof value, 'string', 'Expected native CAD scalar');
+  const scalar = value as string;
+  return scalar.startsWith('"') ? JSON.parse(scalar) as string : scalar;
+};
+const field = (parent: List, key: string) => fields(parent, key)[0];
+const fields = (parent: List, key: string) => parent.filter((child): child is List => Array.isArray(child) && child[0] === key);
+const render = (node: Node): string => Array.isArray(node) ? '(' + node.map(render).join(' ') + ')' : node;
+const digest = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
+const uuid = (id: string) => {
+  const d = digest('FAB-R4 v1 ' + id);
+  return quote(d.slice(0, 8) + '-' + d.slice(8, 12) + '-4' + d.slice(13, 16) + '-8' + d.slice(17, 20) + '-' + d.slice(20, 32));
+};
+const round = (value: number) => Number(value.toFixed(5)).toString();
+const pinLabels: Record<string, readonly [string, string, string][]> = {
+  TPS54360B: [
+    ['1', 'BOOT', 'passive'], ['2', 'VIN', 'power_in'], ['3', 'EN', 'input'], ['4', 'RT_CLK', 'passive'],
+    ['5', 'FB', 'input'], ['6', 'COMP', 'passive'], ['7', 'GND', 'power_in'], ['8', 'SW', 'output'],
+    ['9', 'PowerPAD', 'power_in'],
+  ],
+  SN74LVC08A: [
+    ['1', '1A', 'input'], ['2', '1B', 'input'], ['3', '1Y', 'output'],
+    ['4', '2A', 'input'], ['5', '2B', 'input'], ['6', '2Y', 'output'], ['7', 'GND', 'power_in'],
+    ['8', '3Y', 'output'], ['9', '3A', 'input'], ['10', '3B', 'input'],
+    ['11', '4Y', 'output'], ['12', '4A', 'input'], ['13', '4B', 'input'], ['14', 'VCC', 'power_in'],
+  ],
+  TC4427A: [
+    ['1', 'NC1', 'no_connect'], ['2', 'INA', 'input'], ['3', 'GND', 'power_in'], ['4', 'INB', 'input'],
+    ['5', 'OUTB', 'output'], ['6', 'VDD', 'power_in'], ['7', 'OUTA', 'output'], ['8', 'NC2', 'no_connect'],
+  ],
+};
+const font: List = ['effects', ['font', ['size', '1.27', '1.27']]];
+
+function schematicProperty(key: string, value: string, x: number, y: number, hide: boolean): List {
+  return ['property', quote(key), quote(value), ['at', round(x), round(y), '0'],
+    ...(hide ? [['hide', 'yes']] : []), ['show_name', 'no'], ['do_not_autoplace', 'no'], font];
+}
+
+function customSymbol(part: CatalogPart): List {
+  const name = part.symbol_ref.split(':')[1];
+  const pins = pinLabels[name];
+  assert(pins, 'Unknown custom symbol ' + part.symbol_ref);
+  const height = Math.ceil(pins.length / 2) * 1.27 + 2.54;
+  const left = Math.ceil(pins.length / 2);
+  return ['symbol', quote(name), ['pin_names', ['offset', '1.016']],
+    ['in_bom', 'yes'], ['on_board', 'yes'],
+    schematicProperty('Reference', 'U', 0, height + 2.54, false),
+    schematicProperty('Value', name, 0, -height - 2.54, false),
+    schematicProperty('Footprint', part.footprint_ref, 0, 0, true),
+    schematicProperty('Datasheet', part.supplier_url, 0, 0, true),
+    ['symbol', quote(name + '_0_1'),
+      ['rectangle', ['start', '-10.16', round(height)], ['end', '10.16', round(-height)], ['stroke', ['width', '0.254'], ['type', 'default']],
+        ['fill', ['type', 'background']]]],
+    ['symbol', quote(name + '_1_1'), ...pins.map(([number, label, type], index): List => {
+      const row = index % left;
+      return ['pin', type, 'line', ['at', index < left ? '-12.7' : '12.7', round(height - 2.54 - row * 2.54),
+        index < left ? '0' : '180'], ['length', '2.54'], ['name', quote(label), font], ['number', quote(number), font]];
+    })]];
+}
+
+async function downloadModel(part: CatalogPart) {
+  const source = 'https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/' + starterKit.library_commits.models + '/' +
+    part.step_model.split('/').map(encodeURIComponent).join('/');
+  const path = 'models/' + basename(part.step_model).replace(/[^A-Za-z0-9._-]/g, '_');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch(source, { signal: AbortSignal.timeout(35_000) });
+      assert(response.ok, 'Pinned STEP source HTTP ' + response.status + ': ' + source);
+      const bytes = Buffer.from(await response.arrayBuffer());
+      assert(bytes.length > 10 && bytes.length < 16 * 1024 * 1024 && bytes.toString('utf8', 0, 128).includes('ISO-10303-21;'),
+        'Invalid STEP asset from ' + source);
+      assert.match(bytes.toString('utf8'), /END-ISO-10303-21;\s*$/);
+      await writeFile(join(out, path), bytes);
+      libraryFiles[path] = { source, bytes: bytes.length, sha256: digest(bytes) };
+      return path;
+    } catch (error) {
+      if (attempt === 2) throw error;
+      await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 900));
+    }
+  }
+  throw new Error('Unreachable STEP source retry');
+}
+
+const bindings = new Map<string, BoundPart>();
+const modelPaths = new Map<string, Promise<string>>();
+const hardware = new Set(placementPlan.map(item => item.part));
+for (const key of hardware) {
+  if (key === 'flag' || key === 'testpoint') continue;
+  const catalog = wantedParts.get(key);
+  assert(catalog, 'Missing inventory part ' + key);
+  console.log('Acquiring ' + catalog.mpn + ' / ' + catalog.footprint_ref);
+  if (!modelPaths.has(catalog.step_model)) modelPaths.set(catalog.step_model, downloadModel(catalog));
+  const symbol = catalog.symbol_ref.startsWith('FabR4_Devices:') ? Promise.resolve(customSymbol(catalog)) : auth.symbol(catalog.symbol_ref);
+  const [librarySymbol, footprint] = await Promise.all([symbol, auth.footprint(catalog), modelPaths.get(catalog.step_model)]);
+  bindings.set(key, { catalog, symbolRef: catalog.symbol_ref, symbol: librarySymbol,
+    footprintRef: catalog.footprint_ref, footprint });
+}
+bindings.set('flag', { catalog: null, symbolRef: 'power:PWR_FLAG', symbol: await auth.symbol('power:PWR_FLAG') });
+bindings.set('testpoint', {
+  catalog: null, symbolRef: 'Connector:TestPoint', symbol: await auth.symbol('Connector:TestPoint'),
+  footprintRef: 'TestPoint:TestPoint_Pad_D1.5mm',
+  footprint: ['footprint', quote('TestPoint_Pad_D1.5mm'), ['layer', quote('F.Cu')],
+    ['attr', 'smd', 'exclude_from_bom', 'exclude_from_pos_files'],
+    ['pad', quote('1'), 'smd', 'circle', ['at', '0', '0'], ['size', '1.5', '1.5'], ['layers', quote('F.Cu'), quote('F.Mask')]]],
+});
+
+const rootUuid = uuid('root');
+const sheetId = (name: SheetName) => uuid('sheet/' + name);
+const sheetPath = (name: SheetName) => quote('/' + JSON.parse(rootUuid) + '/' + JSON.parse(sheetId(name)));
+const top = '(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0")';
+const inheritance = (input: BoundPart): List => ['symbol', quote(input.symbolRef), ...input.symbol.slice(2)];
+const edges = (x: number, y: number): List => ['xy', round(x), round(y)];
+const anchorFor = (index: number) => [27 + (index % 7) * 57.15, 25.4 + Math.floor(index / 7) * 43.18] as const;
+
+function schematicParts(item: Placement, index: number) {
+  const part = bindings.get(item.part)!;
+  const [x, y] = anchorFor(index);
+  const allPins = fields(part.symbol, 'symbol').flatMap(node => fields(node, 'pin'));
+  const allPinIds = new Set(allPins.map(pin => text(field(pin, 'number')?.[1])));
+  for (const number of Object.keys(item.pins)) assert(allPinIds.has(number),
+    'No library pin ' + item.ref + '.' + number + ' for schematic net ' + item.pins[number]);
+  const realBOM = part.catalog !== null;
+  const value = part.catalog?.specs.value ?? (item.part === 'testpoint' ? 'TestPoint' : 'PWR_FLAG');
+  const info: Record<string, string> = {
+    Reference: item.ref, Value: value, Footprint: part.footprintRef ?? '', Datasheet: part.catalog?.supplier_url ?? '',
+  };
+  if (part.catalog) {
+    info.MPN = part.catalog.mpn;
+    info.Supplier = part.catalog.supplier;
+    info['Supplier SKU'] = part.catalog.supplier_sku;
+  }
+  const sheetPathValue = sheetPath(item.sheet);
+  const symbol: List = ['symbol', ['lib_id', quote(part.symbolRef)], ['at', round(x), round(y), '0'],
+    ['unit', '1'], ['body_style', '1'], ['exclude_from_sim', 'no'], ['in_bom', realBOM ? 'yes' : 'no'],
+    ['on_board', item.part === 'flag' ? 'no' : 'yes'], ['in_pos_files', realBOM ? 'yes' : 'no'], ['dnp', 'no'],
+    ['uuid', uuid('symbol/' + item.ref)],
+    ...Object.entries(info).map(([k, v], i) => schematicProperty(k, v, x, y - 11.43 + i * 1.27, i > 1 || item.part === 'flag')),
+    ...[...allPinIds].map((number): List => ['pin', quote(number), ['uuid', uuid('pin/' + item.ref + '/' + number)]]),
+    ['instances', ['project', quote(basenameNative), ['path', sheetPathValue, ['reference', quote(item.ref)], ['unit', '1']]]]];
+  const endpointSignals = new Map<string, string | undefined>();
+  const wiring: List[] = [];
+  for (const pin of allPins) {
+    const number = text(field(pin, 'number')?.[1]);
+    const [px, py, theta] = field(pin, 'at')!.slice(1).map(a => Number(text(a)));
+    const ax = x + px;
+    const ay = y - py;
+    const signal = item.pins[number];
+    const end = round(ax) + '/' + round(ay);
+    if (endpointSignals.has(end)) {
+      assert(endpointSignals.get(end) === signal, 'Stacked library pin signals differ at ' + item.ref + '.' + number);
+      continue;
+    }
+    endpointSignals.set(end, signal);
+    const stamp = item.ref + '/' + number + '/' + end;
+    if (!signal) {
+      if (pin[1] !== 'no_connect') wiring.push(['no_connect', ['at', round(ax), round(ay)], ['uuid', uuid('nc/' + stamp)]]);
+      continue;
+    }
+    const radians = theta * Math.PI / 180;
+    const bx = ax - Math.cos(radians) * 3.81;
+    const by = ay + Math.sin(radians) * 3.81;
+    wiring.push(
+      ['wire', ['pts', edges(ax, ay), edges(bx, by)], ['stroke', ['width', '0'], ['type', 'default']], ['uuid', uuid('wire/' + stamp)]],
+      ['global_label', quote(signal), ['shape', 'passive'], ['at', round(bx), round(by), String(theta)],
+        ['effects', ['font', ['size', '1', '1']], ['justify', 'left']], ['uuid', uuid('label/' + stamp)]],
+    );
+  }
+  return [...wiring, symbol];
+}
+
+const sheetNames = Object.keys(sheets) as SheetName[];
+for (const [index, sheet] of sheetNames.entries()) {
+  const placements = placementPlan.filter(part => part.sheet === sheet);
+  const symbols = new Map(placements.map(part => {
+    const binding = bindings.get(part.part)!;
+    return [binding.symbolRef, binding] as const;
+  }));
+  const schematic = [top, '(uuid ' + sheetId(sheet) + ') (paper "A3")',
+    '(title_block (title ' + quote(sheets[sheet]) + ') (rev "1") (comment 1 "pending_ee_review"))',
+    '(lib_symbols ' + [...symbols.values()].map(inheritance).map(render).join('\n') + ')',
+    ...placements.flatMap(schematicParts).map(render),
+    '(sheet_instances (path "/" (page "' + (index + 2) + '"))))', '',
+  ];
+  await writeFile(join(out, sheet + '.kicad_sch'), schematic.join('\n'));
+}
+
+const rootChildren = sheetNames.map((name, index) => {
+  const x = 33.02 + (index % 2) * 106.68;
+  const y = 41.91 + Math.floor(index / 2) * 55.88;
+  const layer: List = ['sheet', ['at', round(x), round(y)], ['size', '77.47', '27.94'],
+    ['exclude_from_sim', 'no'], ['in_bom', 'yes'], ['on_board', 'yes'], ['dnp', 'no'],
+    ['stroke', ['width', '0.1524'], ['type', 'solid']], ['fill', ['color', '0', '0', '0', '0']],
+    ['uuid', sheetId(name)], schematicProperty('Sheetname', sheets[name], x, y - 1.27, false),
+    schematicProperty('Sheetfile', name + '.kicad_sch', x, y + 29.21, false),
+    ['instances', ['project', quote(basenameNative), ['path', quote('/' + JSON.parse(rootUuid)), ['page', quote(String(index + 2))]]]]];
+  return render(layer);
+});
+await writeFile(join(out, basenameNative + '.kicad_sch'), [top, '(uuid ' + rootUuid + ') (paper "A4")',
+  '(title_block (title "FAB-R4 24 V Controller") (rev "1") (comment 1 "pending_ee_review"))', '(lib_symbols)',
+  ...rootChildren, '(sheet_instances (path "/" (page "1"))))', '',
+].join('\n'));
+
+const designNets = [...new Set(placementPlan.flatMap(part => Object.values(part.pins)))].sort();
+const netCodes = new Map(designNets.map((name, index) => [name, index + 1]));
+const netName = (code: number) => designNets[code - 1];
+const layerRecords = [
+  [0, 'F.Cu', 'signal'], [4, 'In1.Cu', 'power'], [6, 'In2.Cu', 'power'], [2, 'B.Cu', 'signal'],
+  [9, 'F.Adhes', 'user'], [11, 'B.Adhes', 'user'], [13, 'F.Paste', 'user'], [15, 'B.Paste', 'user'],
+  [5, 'F.SilkS', 'user'], [7, 'B.SilkS', 'user'], [1, 'F.Mask', 'user'], [3, 'B.Mask', 'user'],
+  [17, 'Dwgs.User', 'user'], [19, 'Cmts.User', 'user'], [21, 'Eco1.User', 'user'], [23, 'Eco2.User', 'user'],
+  [25, 'Edge.Cuts', 'user'], [27, 'Margin', 'user'], [31, 'F.CrtYd', 'user'], [29, 'B.CrtYd', 'user'],
+  [35, 'F.Fab', 'user'], [33, 'B.Fab', 'user'],
+].map(([id, name, kind]): List => [String(id), quote(String(name)), String(kind)]);
+const stroke: List = ['stroke', ['width', '0.05'], ['type', 'default']];
+const viaSize = 0.62;
+const viaDrill = 0.30;
+const point = (key: string, at: Point): List => [key, round(at[0]), round(at[1])];
+const layer = (name: string): List => ['layer', quote(name)];
+
+function maskPolygon() {
+  const path = [[0.38, 0.38], [79.62, 0.38], [79.62, 54.62], [0.38, 54.62]] as const;
+  return path;
+}
+
+function zone(net: string, layerName: string, polygon: readonly Point[], key: string, keepout = false) {
+  const restrictions: List[] = keepout ? [['keepout', ['tracks', 'not_allowed'], ['vias', 'not_allowed'],
+    ['pads', 'allowed'], ['copperpour', 'not_allowed'], ['footprints', 'allowed']]] : [];
+  return ['zone', ['net', quote(net)], layer(layerName), ['uuid', uuid(key)], ['name', quote(key)],
+    ['hatch', 'edge', '0.5'], ['connect_pads', ['clearance', '0.18']], ['min_thickness', '0.18'],
+    ['filled_areas_thickness', 'no'], ...restrictions,
+    ['fill', 'yes', ['thermal_gap', '0.25'], ['thermal_bridge_width', '0.22']],
+    ['polygon', ['pts', ...polygon.map(at => point('xy', at))]]] as List;
+}
+
+const placementSites: PadSite[] = [];
+let hasPadCount = 0;
+
+function boardField(key: string, value: string, x = 0, y = 0, visible = false): List {
+  return ['property', quote(key), quote(value), ['at', round(x), round(y), '0'], layer(visible ? 'F.SilkS' : 'F.Fab'),
+    ...(!visible ? [['hide', 'yes']] : []), ['effects', ['font', ['size', '0.75', '0.75'], ['thickness', '0.13']]]];
+}
+
+function withUuid(node: List, key: string) {
+  const updated = structuredClone(node);
+  const tag = field(updated, 'uuid');
+  if (tag) tag[1] = uuid(key);
+  for (const [index, child] of updated.entries()) {
+    if (Array.isArray(child)) updated[index] = withUuid(child, key + '/' + index);
+  }
+  return updated;
+}
+
+function boardFootprint(item: Placement): List {
+  const binding = bindings.get(item.part)!;
+  assert(binding.footprint && binding.footprintRef && item.at, 'Missing board footprint ' + item.ref);
+  const [x, y, angle = 0] = item.at;
+  const rotation = angle * Math.PI / 180;
+  const settings = new Set(['version', 'generator', 'generator_version', 'at', 'path', 'uuid', 'property', 'model', 'layer']);
+  const children = binding.footprint.slice(2).filter((node): node is List => Array.isArray(node) &&
+    !settings.has(text(node[0]))).map((child, index) => withUuid(child, item.ref + '/' + index));
+  for (const pad of children.filter(child => child[0] === 'pad')) {
+    const number = text(pad[1]);
+    const glue = item.pins[number];
+    const padPosition = field(pad, 'at')!;
+    const size = field(pad, 'size')!;
+    const [localX, localY, rawAngle = 0] = padPosition.slice(1).map(a => Number(text(a)));
+    const worldX = x + localX * Math.cos(rotation) + localY * Math.sin(rotation);
+    const worldY = y - localX * Math.sin(rotation) + localY * Math.cos(rotation);
+    const halfX = Number(text(size[1])) / 2;
+    const halfY = Number(text(size[2])) / 2;
+    const padTheta = (rawAngle + angle) * Math.PI / 180;
+    if (angle) padPosition[3] = String(rawAngle + angle);
+    const halfWidth = Math.abs(Math.cos(padTheta) * halfX) + Math.abs(Math.sin(padTheta) * halfY);
+    const halfHeight = Math.abs(Math.sin(padTheta) * halfX) + Math.abs(Math.cos(padTheta) * halfY);
+    const through = text(pad[2]) !== 'smd';
+    if (glue) pad.push(['net', quote(glue)]);
+    if (!field(pad, 'uuid')) pad.push(['uuid', uuid('pcb-pad/' + item.ref + '/' + hasPadCount)]);
+    placementSites.push({ ref: item.ref, number, x: worldX, y: worldY, halfWidth, halfHeight,
+      through, net: glue ? netCodes.get(glue)! : 0 });
+    hasPadCount++;
+  }
+  for (const number of Object.keys(item.pins)) assert(placementSites.some(pad => pad.ref === item.ref && pad.number === number),
+    'No matching footprint pad ' + item.ref + '.' + number);
+  const propertyRef = fields(binding.footprint, 'property').find(prop => text(prop[1]) === 'Reference');
+  const refPos = propertyRef ? field(propertyRef, 'at')!.slice(1, 3).map(a => Number(text(a))) : [0, -2];
+  const modelNodes = fields(binding.footprint, 'model');
+  const models: List[] = [];
+  if (binding.catalog) {
+    const model = modelNodes.find(node => text(node[1]).endsWith('/' + binding.catalog!.step_model));
+    assert(model, 'Expected model geometry on stock footprint ' + item.ref);
+    const path = 'models/' + basename(binding.catalog.step_model).replace(/[^A-Za-z0-9._-]/g, '_');
+    assert(libraryFiles[path], 'Missing bundled ' + path);
+    models.push(['model', quote('$' + '{KIPRJMOD}/' + path), ...model.slice(2)]);
+  }
+  return ['footprint', quote(binding.footprintRef), ['layer', quote('F.Cu')],
+    ['at', round(x), round(y), String(angle)], ['uuid', uuid('footprint/' + item.ref)],
+    ['path', quote(JSON.parse(sheetPath(item.sheet)) + '/' + JSON.parse(uuid('symbol/' + item.ref)))],
+    boardField('Reference', item.ref, refPos[0], refPos[1], true),
+    boardField('Value', binding.catalog?.specs.value ?? 'TestPoint'),
+    ...(binding.catalog ? [
+      boardField('MPN', binding.catalog.mpn), boardField('Supplier', binding.catalog.supplier),
+      boardField('Supplier SKU', binding.catalog.supplier_sku),
+    ] : []),
+    ...children, ...models];
+}
+
+const footprints = placementPlan.filter(item => item.at).map(boardFootprint);
+for (const hole of holes) {
+  footprints.push(['footprint', quote('MountingHole:MountingHole_3.2mm_M3'), layer('F.Cu'),
+    ['at', round(hole.x), round(hole.y)], ['uuid', uuid('hole/' + hole.ref)],
+    ['attr', 'through_hole', 'exclude_from_bom', 'exclude_from_pos_files'],
+    boardField('Reference', hole.ref, 0, -3.1, true), boardField('Value', 'M3 NPTH'),
+    ['pad', quote(''), 'np_thru_hole', 'circle', ['at', '0', '0'], ['size', '3.2', '3.2'],
+      ['drill', '3.2'], ['layers', quote('*.Cu'), quote('*.Mask')], ['uuid', uuid('hole-pad/' + hole.ref)]]]);
+}
+console.log('Routing ' + placementSites.length + ' pad sites on ' + designNets.length + ' nets');
+const route = routeBoard(dimensions.width, dimensions.height, placementSites,
+  holes.map(hole => ({ ...hole, radius: hole.keepout / 2 + 0.18 })),
+  ['USB_D_P', 'USB_D_N', 'BUCK_SW', 'BUCK_BOOT', 'BUCK_FB', 'VM24', 'V5', 'V3V3'].map(name => netCodes.get(name)!));
+const paths: List[] = [
+  ...route.tracks.map((track, i): List => ['segment', point('start', track.a), point('end', track.b), ['width', round(track.width)],
+    layer(track.layer), ['net', quote(netName(track.net))], ['uuid', uuid('trace/' + i)]]),
+  ...route.vias.map((via, i): List => ['via', point('at', via.at), ['size', round(viaSize)], ['drill', round(viaDrill)],
+    ['layers', quote('F.Cu'), quote('B.Cu')], ['net', quote(netName(via.net))], ['uuid', uuid('via/' + i)]]),
+];
+const zones = [
+  zone('GND', 'In1.Cu', maskPolygon(), 'Ground reference plane'),
+  zone('VM24', 'In2.Cu', [[0.38, 0.38], [79.62, 0.38], [79.62, 18.5], [0.38, 18.5]], 'Protected motor power'),
+  zone('V5', 'In2.Cu', [[57, 19], [79.62, 19], [79.62, 53], [57, 53]], 'Five volt distribution'),
+  zone('V3V3', 'In2.Cu', [[15.5, 19], [56.6, 19], [56.6, 52.3], [15.5, 52.3]], 'Three volt distribution'),
+];
+for (const hole of holes) {
+  const polygon: Point[] = Array.from({ length: 32 }, (_, index) => {
+    const theta = index * Math.PI / 16;
+    return [hole.x + Math.cos(theta) * hole.keepout / 2, hole.y + Math.sin(theta) * hole.keepout / 2];
+  });
+  for (const copper of copperLayers) zones.push(zone('', copper.name, polygon, hole.ref + ' standoff keepout ' + copper.name, true));
+}
+const antenna: Point[] = [[25, 50], [43, 50], [43, 54.8], [25, 54.8]];
+for (const copper of copperLayers) zones.push(zone('', copper.name, antenna, 'Antenna copper keepout ' + copper.name, true));
+
+const silk: List[] = [
+  ['gr_text', quote('FAB-R4 CTRL  REV 1'), ['at', '55', '47', '0'], layer('F.SilkS'), ['uuid', uuid('silk/design')],
+    ['effects', ['font', ['size', '0.85', '0.85'], ['thickness', '0.14']]]],
+  ...[['+24V / GND', 64, 2], ['M1', 12, 1.5], ['M2', 25.2, 1.5], ['M3', 38.4, 1.5], ['M4', 51.6, 1.5],
+    ['ESTOP NC', 54.9, 20.5], ['I2C', 22, 53.6]].map(([label, x, y]): List => [
+    'gr_text', quote(String(label)), ['at', String(x), String(y), '0'], layer('F.SilkS'), ['uuid', uuid('silk/' + label)],
+    ['effects', ['font', ['size', '0.75', '0.75'], ['thickness', '0.13']]]]),
+];
+const stackup = [
+  '(setup (stackup',
+  '(layer "F.SilkS" (type "Top Silk Screen")) (layer "F.Paste" (type "Top Solder Paste"))',
+  '(layer "F.Mask" (type "Top Solder Mask") (thickness 0.01))',
+  '(layer "F.Cu" (type "copper") (thickness 0.035))',
+  '(layer "dielectric 1" (type "prepreg") (thickness 0.257) (material "FR4") (epsilon_r 4.4) (loss_tangent 0.02))',
+  '(layer "In1.Cu" (type "copper") (thickness 0.018))',
+  '(layer "dielectric 2" (type "core") (thickness 0.960) (material "FR4") (epsilon_r 4.4) (loss_tangent 0.02))',
+  '(layer "In2.Cu" (type "copper") (thickness 0.018))',
+  '(layer "dielectric 3" (type "prepreg") (thickness 0.257) (material "FR4") (epsilon_r 4.4) (loss_tangent 0.02))',
+  '(layer "B.Cu" (type "copper") (thickness 0.035))',
+  '(layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))',
+  '(layer "B.Paste" (type "Bottom Solder Paste")) (layer "B.SilkS" (type "Bottom Silk Screen"))',
+  '(copper_finish "None") (dielectric_constraints no)) (pad_to_mask_clearance 0))',
+].join('\n');
+const board = [
+  '(kicad_pcb (version 20260206) (generator "pcbnew") (generator_version "10.0")',
+  '(general (thickness 1.6) (legacy_teardrops no)) (paper "A4")',
+  render(['layers', ...layerRecords]), stackup,
+  render(['gr_rect', ['start', '0', '0'], ['end', '80', '55'], stroke, ['fill', 'none'],
+    layer('Edge.Cuts'), ['uuid', uuid('outline')]]),
+  ...silk.map(render), ...footprints.map(render), ...paths.map(render), ...zones.map(render), ')', '',
+];
+await writeFile(join(out, basenameNative + '.kicad_pcb'), board.join('\n'));
+
+const projectTemplate = {
+  meta: { filename: basenameNative + '.kicad_pro', version: 1 },
+  sheets: sheetNames.map(name => [JSON.parse(sheetId(name)), sheets[name]]),
+  board: { design_settings: { rules: {
+    min_clearance: 0.15, min_track_width: 0.18, min_via_diameter: 0.60, min_through_hole_diameter: 0.30,
+    min_annular_width: 0.13, min_copper_edge_clearance: 0.25,
+  } } },
+};
+await writeFile(join(out, basenameNative + '.kicad_pro'), JSON.stringify(projectTemplate, null, 2) + '\n');
+
+const drc = [
+  '(version 1)',
+  '  (rule "jlcpcb_4layer_v1 copper clearance" (constraint clearance (min 0.15mm)))',
+  '  (rule "jlcpcb_4layer_v1 external routing" (constraint track_width (min 0.18mm)))',
+  '  (rule "jlcpcb_4layer_v1 via size" (constraint via_diameter (min 0.60mm)))',
+  '  (rule "jlcpcb_4layer_v1 mechanical drill" (condition "A.Type == \'Via\'") (constraint hole_size (min 0.30mm)))',
+  '  (rule "jlcpcb_4layer_v1 annular ring" (condition "A.Type == \'Via\'") (constraint annular_width (min 0.13mm)))',
+  '  (rule "jlcpcb_4layer_v1 copper to routed edge" (constraint edge_clearance (min 0.25mm)))',
+  '',
+].join('\n');
+await writeFile(join(out, 'jlcpcb_4layer_v1.kicad_dru'), drc);
+await writeFile(join(out, basenameNative + '.kicad_dru'), drc);
+
+const custom = [...bindings.values()].filter(part => part.symbolRef.startsWith('FabR4_Devices:'));
+await writeFile(join(out, 'FabR4_Devices.kicad_sym'),
+  '(kicad_symbol_lib (version 20251024) (generator "kicad_symbol_editor") (generator_version "10.0")\n' +
+    custom.map(part => render(part.symbol)).join('\n') + ')\n');
+
+const review = {
+  schema: 'fabric-design-review/v1', design_review_status: 'pending_ee_review',
+  project: benchId, revision: 1, status: 'pending_ee_review',
+};
+await writeFile(join(out, 'design-review.json'), JSON.stringify(review, null, 2) + '\n');
+const metadata = {
+  project: benchId, revision: 1, toolchain: 'KiCad ' + version,
+  design_review_status: 'pending_ee_review', ruleset: 'jlcpcb_4layer_v1',
+  rulesetSource: 'https://jlcpcb.com/capabilities/Capabilities?type=1',
+  layers: copperLayers, dimensionsMm: dimensions, holes,
+  origin: { boardXY: [0, 0], basis: 'upper-left outline corner' },
+  connectors: { usb: { reference: 'J1', edge: 'west', alongEdgeMm: 26, footprintOrigin: [6.1, 23.025], angleDegrees: 270 },
+    input: { reference: 'J2', edge: 'north' }, outputs: ['J4', 'J5', 'J6', 'J7'], i2c: 'J8', limits: 'J9', stop: 'J10' },
+  spice, modelFiles: libraryFiles, librarySources: [...auth.assets.values()],
+  components: placementPlan.filter(part => bindings.get(part.part)!.catalog).map(part => ({
+    ref: part.ref, at: part.at, sheet: part.sheet, ...bindings.get(part.part)!.catalog, pins: part.pins,
+  })),
+  statistics: {
+    electricalPlacements: placementPlan.filter(part => bindings.get(part.part)!.catalog).length,
+    sheetCount: 1 + sheetNames.length, boardFootprints: footprints.length, boardPadCount: hasPadCount + holes.length,
+    namedNets: designNets.length, routedSegments: route.tracks.length, routeVias: route.vias.length,
+    routeLengthMm: Number(route.tracks.reduce((acc, track) => acc + Math.hypot(track.a[0] - track.b[0], track.a[1] - track.b[1]), 0).toFixed(3)),
+    generatorUnrouted: route.incomplete.map(item => ({ net: netName(item.net), pin: item.pin })),
+  },
+};
+await writeFile(join(out, 'benchmark.json'), JSON.stringify(metadata, null, 2) + '\n');
+console.log(JSON.stringify(metadata.statistics));

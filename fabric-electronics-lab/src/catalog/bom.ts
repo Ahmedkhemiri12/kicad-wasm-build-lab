@@ -62,11 +62,11 @@ export function readCatalogBom(csv: Buffer): CatalogBomRow[] {
   });
 }
 
-function rowIssue(row: CatalogBomRow, candidate: CatalogPart | undefined, kit: string | null): string | null {
+function rowIssue(row: CatalogBomRow, candidate: (CatalogPart & { in_selected_kit: boolean }) | undefined, kit: string | null): string | null {
   if (!row.MPN || !row.Supplier || !row['Supplier SKU']) return 'missing_purchase_identity';
   if (!candidate || candidate.mpn !== row.MPN) return 'unrecognized_purchase_identity';
   if (candidate.approval_status !== 'approved') return 'part_not_approved';
-  if (kit && candidate.course_kit_tag !== kit) return 'outside_selected_course_kit';
+  if (kit && !candidate.in_selected_kit) return 'outside_selected_course_kit';
   if (candidate.footprint_ref !== row.Footprint) return 'footprint_mismatch';
   return null;
 }
@@ -79,9 +79,10 @@ export async function auditCatalogBom(pool: Pool, snapshotId: string, csv: Buffe
   );
   if (!policy.rows[0]) throw new Error('Catalog audit snapshot not found');
   const { course_kit_tag, allowed_kit_only } = policy.rows[0];
-  const catalog = await pool.query<CatalogPart>(
-    'SELECT * FROM parts_catalog WHERE supplier_sku=ANY($1::text[])',
-    [[...new Set(rows.map(row => row['Supplier SKU']).filter(Boolean))]],
+  const catalog = await pool.query<CatalogPart & { in_selected_kit: boolean }>(
+    'SELECT p.*, EXISTS (SELECT 1 FROM course_kit_parts k WHERE k.part_id=p.id AND k.kit_tag=$2) AS in_selected_kit ' +
+      'FROM parts_catalog p WHERE p.supplier_sku=ANY($1::text[])',
+    [[...new Set(rows.map(row => row['Supplier SKU']).filter(Boolean))], allowed_kit_only ? course_kit_tag : null],
   );
   const bySku = new Map(catalog.rows.map(part => [part.supplier + '/' + part.supplier_sku, part]));
   const issues = rows.flatMap(row => {

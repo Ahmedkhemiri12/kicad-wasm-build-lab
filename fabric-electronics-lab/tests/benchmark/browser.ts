@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { chromium, firefox, type Browser, type Frame } from 'playwright';
+import { sha256, withProjectLock, type Principal, type Project, type ProjectService, type Snapshot } from '../../src/control/index.js';
+import { parseSexpr } from '../../src/worker/geometry.js';
+import { importBrowser, login, matchingResponse, nativeEditorFrame, type Client } from '../shell/browser-harness.js';
+// @ts-expect-error Linux process-tree observer from the previous browser qualification.
+import { browserRss } from '../browser/editor.mjs';
+import { boardName, field, many, property } from './native.js';
+
+const sensorSheet = 'sensors_safety.kicad_sch';
+const fixtureBoard = 'worker-fixture.kicad_pcb';
+const fixtureId = 'c1111111-1111-4111-8111-111111111121';
+
+interface NativeModule {
+  kicadCollabSnapshotItems(): string | Promise<string>;
+  kicadPluginEditItems(edit: string): string | Promise<string>;
+  kicadPluginEditStatus(id: number): string | Promise<string>;
+}
+type Driver = { name: string; token: string; principal: Principal };
+type Engine = 'chromium' | 'firefox';
+type Target = {kind: 'footprint' | 'symbol'; file: string; uuid: string; tool: 'PCB' | 'Schematic'};
+export type Measurement = { engine: Engine; scenario: 'small' | 'benchmark'; version: string; coldMs: number;
+  warmMs: number; peakRssKiB: number; samples: {ms:number;rssKiB:number;processes:number}[];
+  coldWasmTransfer: number; warmWasmTransfer: number };
+
+function partId(native: Buffer, kind: Target['kind'], reference: string) {
+  const root = parseSexpr(native.toString('utf8'), kind === 'symbol' ? 'kicad_sch' : 'kicad_pcb');
+  const matches = many(root, kind).filter(item => property(item,'Reference') === reference);
+  assert.equal(matches.length, 1, 'Expected one ' + kind + ' for ' + reference);
+  const id = field(matches[0], 'uuid') || field(matches[0], 'tstamp');
+  assert.match(id, /^[a-f0-9-]{36}$/);
+  return id;
+}
+
+function button(client: Client, name: string) {
+  return client.page.getByRole('button', {name,exact:true});
+}
+async function send<T>(client: Client, label: string, route: string, expected = 200) {
+  const [response] = await Promise.all([matchingResponse(client.page, 'POST', route), button(client, label).click()]);
+  assert.equal(response.status(),expected, label + ': ' + (await response.text()).slice(0,800));
+  return response.json() as Promise<T>;
+}
+async function checkDrive(client: Client, canDrive: boolean) {
+  await client.page.waitForFunction(value => {
+    const node = Array.from(document.querySelectorAll('button')).find(node => node.textContent?.trim() === 'Save Revision');
+    return node && node.disabled === !value;
+  }, canDrive);
+}
+
+function collectBrowser(client: Client) {
+  const {page: _page, context: _context, ...details} = client;
+  return details;
+}
+
+export async function makeBenchmarkBrowser() {
+  const network = {
+    denied: [] as {owner:string;kind:string;url:string}[],
+    csp: [] as {owner:string;directive:string;blocked:string}[],
+    proxy: [] as {method:string;host:string}[],
+  };
+  const proxy = createServer((req,res) => {
+    network.proxy.push({method:req.method || 'HTTP',host:req.headers.host ?? ''});
+    res.writeHead(403);
+    res.end();
+  });
+  proxy.on('connect', (req,socket) => {
+    network.proxy.push({method:'CONNECT',host:req.url ?? ''});
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+  });
+  await new Promise<void>((ok, fail) => {
+    proxy.once('error', fail);
+    proxy.listen(0, '127.0.0.1', ok);
+  });
+  const address = proxy.address();
+  assert(address && typeof address !== 'string');
+  const engines = {chromium,firefox};
+  return {
+    network,
+    async launch(engine: Engine, driver: Driver, keepCache = false) {
+      const browser = await engines[engine].launch({headless:false,
+        env: {...process.env,LIBGL_ALWAYS_SOFTWARE:'1'},
+        proxy: {server:'http://127.0.0.1:' + address.port,bypass:'127.0.0.1,localhost'},
+        ...(engine === 'chromium' ? {args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader',
+          '--disable-background-networking','--disable-component-update']} : {firefoxUserPrefs:{
+          'webgl.force-enabled':true,'webgl.disabled':false,'datareporting.healthreport.uploadEnabled':false,
+        }}),
+      });
+      try {
+        const client = await importBrowser(browser, engine, driver.name, network.denied, network.csp, {
+          preserveHttpCache: keepCache,
+        });
+        return {browser,client};
+      } catch (error) {
+        await browser.close();
+        throw error;
+      }
+    },
+    close: () => new Promise<void>(ok => { proxy.closeAllConnections(); proxy.close(() => ok()); }),
+  };
+}
+type Harness = Awaited<ReturnType<typeof makeBenchmarkBrowser>>;
+
+async function boardPerformance(harness: Harness, engine: Engine, driver: Driver, project: Project, filename: string,
+  uuid: string, scenario: Measurement['scenario'], evidence: string): Promise<Measurement> {
+  const sample: Measurement['samples'] = [];
+  const {browser,client} = await harness.launch(engine, driver, true);
+  let stop = false;
+  const started = performance.now();
+  const observer = (async () => {
+    while (!stop) {
+      const rss = await browserRss();
+      sample.push({ms:performance.now() - started,rssKiB:rss[engine],processes:rss.count[engine]});
+      await delay(175);
+    }
+  })();
+  const wasmTransfer = (frame: Frame) => frame.evaluate(() => performance.getEntriesByType('resource')
+    .map(row => row as PerformanceResourceTiming).filter(row => row.name.endsWith('/kicad_editor.wasm'))
+    .reduce((sum, row) => sum + row.transferSize,0));
+  const folder = join(evidence,'performance-' + scenario + '-' + engine);
+  await mkdir(folder, {recursive:true});
+  try {
+    await login(client, project.id, driver.token, folder, project.name, 'pcb');
+    const cold = await nativeEditorFrame(client, 'PCB', filename, uuid);
+    const coldMs = performance.now() - started;
+    const coldWasmTransfer = await wasmTransfer(cold);
+    const warmStart = performance.now();
+    const response = await client.page.goto(client.page.url(), {waitUntil:'domcontentloaded'});
+    assert.equal(response?.status(), 200);
+    const warm = await nativeEditorFrame(client, 'PCB', filename, uuid);
+    const warmMs = performance.now() - warmStart;
+    const warmWasmTransfer = await wasmTransfer(warm);
+    await delay(300);
+    assert.deepEqual(client.pageErrors, []);
+    const peakRssKiB = Math.max(...sample.map(row => row.rssKiB));
+    assert(sample.length >= 5 && peakRssKiB > 0);
+    assert(coldWasmTransfer > 0 && warmWasmTransfer < coldWasmTransfer,
+      'Warm cache was not observed: ' + JSON.stringify({coldWasmTransfer,warmWasmTransfer}));
+    return {engine,scenario,version:client.version,coldMs,warmMs,peakRssKiB,samples:sample,
+      coldWasmTransfer,warmWasmTransfer};
+  } finally {
+    stop = true;
+    await observer;
+    await writeFile(join(folder,'browser.json'),JSON.stringify(collectBrowser(client),null,2) + '\n');
+    await browser.close();
+  }
+}
+
+async function makeSmallProject(service: ProjectService, driver: Driver) {
+  const project = await service.createProject(driver.principal, 'Small PCB comparison fixture', 'private');
+  const files = await Promise.all([fixtureBoard, 'worker-fixture.kicad_sch','worker-fixture.kicad_pro']
+    .map(async path => ({path,bytes:await readFile(new URL('../../fixtures/worker/' + path, import.meta.url))})));
+  await withProjectLock(service.pool,project.id,db => service.createSnapshot(db,project.id,driver.name,{parentId:null,files}));
+  const board = parseSexpr(files[0].bytes.toString('utf8'),'kicad_pcb');
+  assert(many(board,'footprint').some(row => field(row,'uuid') === fixtureId), 'Pinned small-board object is unavailable');
+  return project;
+}
+
+async function blob(frame: Frame, uuid: string) {
+  return frame.evaluate(async id => {
+    const mod = (window as Window & {Module:NativeModule}).Module;
+    const body = JSON.parse(await mod.kicadCollabSnapshotItems()) as {added:{sexpr:string}[]};
+    return body.added.find(item => item.sexpr.includes(id))?.sexpr ?? '';
+  },uuid);
+}
+
+function replaceProperty(expression: string, name: string, next: string, required: boolean) {
+  const existing = new RegExp('(\\(\\s*property\\s+"' + name + '"\\s+)"(?:\\\\.|[^"\\\\])*"');
+  if (required) assert(existing.test(expression), 'Native item has no property ' + name);
+  return expression.replace(existing, (_field,prefix) => prefix + JSON.stringify(next));
+}
+
+async function qualifyChange(author: Frame, peer: Frame, target: Target) {
+  const before = await blob(author,target.uuid);
+  assert.match(before,/\(\s*property\s+"Value"\s+"10k"/);
+  let changed = replaceProperty(before,'Value','4.7k',true);
+  changed = replaceProperty(changed,'MPN','0805W8F4701T5E',target.kind === 'symbol');
+  changed = replaceProperty(changed,'Supplier','lcsc',target.kind === 'symbol');
+  changed = replaceProperty(changed,'Supplier SKU','C17673',target.kind === 'symbol');
+  const start = performance.now();
+  const queued = await author.evaluate(async sexpr => JSON.parse(await
+    (window as Window & {Module:NativeModule}).Module.kicadPluginEditItems(JSON.stringify({
+      label:'Review R51 limit input response',upsert:[{sexpr}],remove:[],
+    }))), changed);
+  assert(queued.ok && queued.operation > 0, JSON.stringify(queued));
+  const committed = await author.waitForFunction(async id => {
+    const result = JSON.parse(await (window as Window & {Module:NativeModule}).Module.kicadPluginEditStatus(id));
+    return result.status === 'queued' ? null : result;
+  },queued.operation,{timeout:30_000});
+  const result = await committed.jsonValue() as {status:string;changed:string[];added:string[];removed:string[]};
+  assert.equal(result.status,'applied',JSON.stringify(result));
+  assert.deepEqual(result.changed,[target.uuid]);
+  assert.deepEqual(result.added,[]);
+  assert.deepEqual(result.removed,[]);
+  await peer.waitForFunction(async id => {
+    const result = JSON.parse(await (window as Window & {Module:NativeModule}).Module.kicadCollabSnapshotItems()) as {
+      added:{sexpr:string}[];
+    };
+    return result.added.some(item => item.sexpr.includes(id) && /\(\s*property\s+"Value"\s+"4\.7k"/.test(item.sexpr));
+  },target.uuid,{timeout:30_000});
+  return {tool:target.tool, item:target.uuid, ms:performance.now()-start, operation:result};
+}
+
+export async function benchmarkCollaborate(options: {harness:Harness;service:ProjectService;project:Project;baseline:Snapshot;
+  actors:[Driver,Driver]; evidence:string; metrics:Measurement[]}) {
+  const {harness,service,project,baseline,actors:[student,tutor],evidence,metrics} = options;
+  const board = await service.readSnapshotFile(project.id,baseline.id,boardName);
+  const schematic = await service.readSnapshotFile(project.id,baseline.id,sensorSheet);
+  const pcb: Target = {tool:'PCB',kind:'footprint',file:boardName,uuid:partId(board,'footprint','R51')};
+  const sch: Target = {tool:'Schematic',kind:'symbol',file:sensorSheet,uuid:partId(schematic,'symbol','R51')};
+  const small = await makeSmallProject(service,student);
+  for (const engine of ['chromium','firefox'] as const) {
+    metrics.push(await boardPerformance(harness,engine,student,small,fixtureBoard,fixtureId,'small',evidence));
+    metrics.push(await boardPerformance(harness,engine,student,project,boardName,pcb.uuid,'benchmark',evidence));
+  }
+  const browsers: Browser[] = [];
+  const clients: Client[] = [];
+  try {
+    const launch = async (engine: Engine, actor: Driver) => {
+      const {browser,client} = await harness.launch(engine,actor);
+      browsers.push(browser); clients.push(client);
+      await login(client,project.id,actor.token,evidence,project.name,'pcb');
+      await client.page.getByText(/Revision 1.*Pending EE review/).waitFor();
+      return client;
+    };
+    const [a,b] = await Promise.all([launch('chromium',student),launch('firefox',tutor)]);
+    const api = '/api/v1/electronics_projects/' + project.id + '/classroom';
+    const review = '/api/v1/projects/' + project.id + '/annotations';
+    const both = async (target: Target) => Promise.all(clients.map(async client => {
+      await button(client,target.tool).click();
+      if (target.tool === 'Schematic') await client.page.getByRole('combobox',{name:'Schematic sheet'}).selectOption(target.file);
+      return nativeEditorFrame(client,target.tool,target.file,target.uuid);
+    }));
+    await both(pcb);
+    await Promise.all([checkDrive(a,true),checkDrive(b,false)]);
+    async function annotate(targetKind: string,targetRef: string, text: string) {
+      await b.page.getByLabel('Anchor type').selectOption(targetKind);
+      await b.page.getByLabel('Anchor reference').fill(targetRef);
+      await b.page.getByLabel('Comment',{exact:true}).fill(text);
+      const {annotation} = await send<{annotation:{snapshot_id:string;target_kind:string;target_ref:string;status:string}}>(
+        b,'Pin comment',review,201);
+      assert.deepEqual([annotation.snapshot_id,annotation.target_kind,annotation.target_ref,annotation.status],
+        [baseline.id,targetKind,targetRef,'open']);
+      await a.page.getByText(text,{exact:true}).waitFor();
+      return annotation;
+    }
+    const annotations = [
+      await annotate('component_uuid',pcb.uuid,'Review R51 and keep the footprint and purchase metadata in sync.'),
+      await annotate('net_name','LIMIT_A_FILTERED','Recheck the limit input cutoff after the R51 substitution.'),
+    ];
+    await send(b,'Request Drive',api + '/request');
+    await send(a,'Grant Drive',api + '/grant');
+    await Promise.all([checkDrive(a,false),checkDrive(b,true)]);
+    const [aPcb,bPcb] = await both(pcb);
+    const editedPcb = await qualifyChange(bPcb,aPcb,pcb);
+    const [aSch,bSch] = await both(sch);
+    const editedSch = await qualifyChange(bSch,aSch,sch);
+    await send(a,'Release Drive',api + '/revoke');
+    await Promise.all([checkDrive(a,true),checkDrive(b,false)]);
+    const {snapshot} = await send<{snapshot:Snapshot}>(a,'Save Revision',api + '/checkpoint',201);
+    assert.equal(snapshot.parentId,baseline.id);
+    assert.equal(snapshot.generation,2);
+    assert.notEqual(snapshot.manifestSha256,baseline.manifestSha256);
+    for (const target of [pcb,sch]) {
+      const prior = await service.readSnapshotFile(project.id,baseline.id,target.file);
+      const next = await service.readSnapshotFile(project.id,snapshot.id,target.file);
+      assert.notEqual(sha256(prior),sha256(next));
+      assert.equal(partId(next,target.kind,'R51'),target.uuid);
+      const items = parseSexpr(next.toString('utf8'),target.kind === 'symbol' ? 'kicad_sch' : 'kicad_pcb');
+      const component = many(items,target.kind).find(item => property(item,'Reference') === 'R51')!;
+      assert.equal(property(component,'Value'),'4.7k');
+      if (target.kind === 'symbol') assert.equal(property(component,'Supplier SKU'),'C17673');
+    }
+    const models = (revision: Snapshot) => revision.manifest.filter(file => file.path.startsWith('models/'));
+    assert.deepEqual(models(snapshot),models(baseline));
+    const {rows:audit} = await service.pool.query('SELECT actor_id,kind,details FROM collaboration_audit_log WHERE project_id=$1 ORDER BY id',
+      [project.id]);
+    assert.deepEqual(audit.filter(row => row.kind.startsWith('drive.')).map(row => row.kind),
+      ['drive.requested','drive.granted','drive.revoked']);
+    assert.equal(audit.filter(row => row.kind === 'annotation.created').length,2);
+    for (const client of clients) {
+      assert.deepEqual(client.pageErrors, []);
+      assert(client.sockets.some(socket => socket.rooms.some(room => room.endsWith(boardName)) && socket.outgoing > 1));
+      assert(client.sockets.some(socket => socket.rooms.some(room => room.endsWith(sensorSheet)) && socket.outgoing > 1));
+    }
+    await a.page.screenshot({path:join(evidence,'fab-r4-review-revision-2.png')});
+    return {snapshot, annotations, edits:[editedPcb,editedSch],audit};
+  } finally {
+    await writeFile(join(evidence,'benchmark-browsers.json'),JSON.stringify({metrics,clients:clients.map(collectBrowser),
+      network:harness.network},null,2) + '\n');
+    await Promise.all(browsers.map(browser => browser.close()));
+  }
+}

@@ -79,8 +79,9 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
   const [role, setRole] = useState('');
   const [drive, setDrive] = useState<Drive>();
   const [canDrive, setCanDrive] = useState(false);
-  const [pane, setPane] = useState<Pane>('Schematic');
-  const [tool, setTool] = useState<'Schematic'|'PCB'>('Schematic');
+  const initialTool = new URLSearchParams(location.search).get('tool') === 'pcb' ? 'PCB' : 'Schematic';
+  const [pane, setPane] = useState<Pane>(initialTool);
+  const [tool, setTool] = useState<'Schematic'|'PCB'>(initialTool);
   const [schematicSheet, setSchematicSheet] = useState('');
   const [drawer, showDrawer] = useState(true);
   const [error, setError] = useState('');

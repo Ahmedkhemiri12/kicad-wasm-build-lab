@@ -3,7 +3,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
+import { setTimeout as pause } from 'node:timers/promises';
 import { Pool } from 'pg';
 import { chromium, firefox, type Browser, type Frame } from 'playwright';
 import { FileObjectStore, withProjectLock } from '../../src/control/index.js';
@@ -23,7 +25,7 @@ const channel = 'fabric-electronics/cross-probe/v1';
 
 type Viewport = { cx: number; cy: number; scale: number; w: number; h: number };
 type ViewportTarget = { cx: number; cy: number; hw: number; hh: number };
-type NativeWindow = Window & { kicadCrossProbeSend?: unknown; __e5ProbeSeen?: boolean; Module: {
+type NativeWindow = Window & { kicadCrossProbeSend?: unknown; __e5ProbeSeen?: boolean; Module?: {
   kicadCollabGetViewport(): string | Promise<string>;
   kicadCollabFitViewport(cx: number, cy: number, hw: number, hh: number): void | Promise<void>;
   kicadCollabTestSelectByUuid(uuid: string): boolean | Promise<boolean>;
@@ -43,18 +45,31 @@ async function open(client: Client, tool: 'Schematic' | 'PCB') {
   return iframe;
 }
 
+async function observe<T>(label: () => string, get: () => Promise<T | undefined>): Promise<T> {
+  const deadline = performance.now() + 30_000;
+  do {
+    const sample = await get();
+    if (sample !== undefined) return sample;
+    await pause(40);
+  } while (performance.now() < deadline);
+  throw new Error(label());
+}
+
 async function selection(frame: Frame, uuid: string) {
-  const observed = await frame.waitForFunction(async id => {
-    const raw = await (window as NativeWindow).Module.kicadCollabGetSelectionFull();
-    const state = JSON.parse(raw) as { uuids: string[] };
-    return state.uuids.includes(id) ? state.uuids : null;
-  }, uuid, { timeout: 30_000 });
-  return await observed.jsonValue() as string[];
+  let observed: string[] = [];
+  return observe(() => 'Native editor did not select ' + uuid + ' in ' + frame.url() + ', observed ' + JSON.stringify(observed),
+    async () => {
+      observed = await frame.evaluate(async () => {
+        const raw = await (window as NativeWindow).Module!.kicadCollabGetSelectionFull();
+        return (JSON.parse(raw) as { uuids: string[] }).uuids;
+      });
+      return observed.includes(uuid) ? observed : undefined;
+    });
 }
 
 async function visibleNativePosition(frame: Frame, uuid: string) {
   return await frame.evaluate(async id => {
-    const m = (window as NativeWindow).Module;
+    const m = (window as NativeWindow).Module!;
     const viewport = JSON.parse(await m.kicadCollabGetViewport()) as Viewport;
     const [x, y] = (await m.kicadCollabGetPos(id)).split(',').map(Number);
     return { viewport, x, y };
@@ -62,12 +77,16 @@ async function visibleNativePosition(frame: Frame, uuid: string) {
 }
 
 async function expectViewport(frame: Frame, target: ViewportTarget) {
-  const fit = await frame.waitForFunction(async ({ cx, cy, hw, hh }) => {
-    const viewport = JSON.parse(await (window as NativeWindow).Module.kicadCollabGetViewport()) as Viewport;
+  let last: Viewport | undefined;
+  return observe(() => 'Native viewport did not reach ' + JSON.stringify(target) + ' in ' + frame.url() +
+    ', observed ' + JSON.stringify(last), async () => {
+    const viewport = await frame.evaluate(async () =>
+      JSON.parse(await (window as NativeWindow).Module!.kicadCollabGetViewport()) as Viewport);
+    last = viewport;
     return Number.isFinite(viewport.scale) && viewport.scale > 0 &&
-      Math.abs(viewport.cx - cx) <= hw * 0.02 && Math.abs(viewport.cy - cy) <= hh * 0.02 ? viewport : null;
-  }, target, { timeout: 30_000 });
-  return await fit.jsonValue() as Viewport;
+      Math.abs(viewport.cx - target.cx) <= target.hw * 0.02 &&
+      Math.abs(viewport.cy - target.cy) <= target.hh * 0.02 ? viewport : undefined;
+  });
 }
 
 async function schematicFollow(leader: Client, follower: Client, frames: [Frame, Frame], targets: ViewportTarget[]) {
@@ -78,9 +97,9 @@ async function schematicFollow(leader: Client, follower: Client, frames: [Frame,
   const samples = [];
   for (const target of targets) {
     await frames[0].evaluate(async ({ cx, cy, hw, hh }) => {
-      await (window as NativeWindow).Module.kicadCollabFitViewport(cx, cy, hw, hh);
+      await (window as NativeWindow).Module!.kicadCollabFitViewport(cx, cy, hw, hh);
     }, target);
-    const [source, observed] = await Promise.all(frames.map(frame => expectViewport(frame, target)));
+    const [source, observed] = await Promise.all([expectViewport(frames[0], target), expectViewport(frames[1], target)]);
     samples.push({ target, source, observed });
   }
   await button(follower, 'Stop following').click();
@@ -196,10 +215,10 @@ test('schematic Follow and scoped two-way native cross-probe in the classroom sh
           controller.abort();
         }, { signal: controller.signal });
       }, { channel, origin, explicit });
-      assert(await frame.evaluate(id => (window as NativeWindow).Module.kicadCollabTestSelectByUuid(id), from),
+      assert(await frame.evaluate(id => (window as NativeWindow).Module!.kicadCollabTestSelectByUuid(id), from),
         client.engine + ' could not select the native source component ' + from);
       await selection(frame, from);
-      if (explicit) assert(await frame.evaluate(action => (window as NativeWindow).Module.kicadTestRunAction(action), action),
+      if (explicit) assert(await frame.evaluate(action => (window as NativeWindow).Module!.kicadTestRunAction(action), action),
         client.engine + ' could not invoke native ' + action);
       await client.page.waitForFunction(() => (window as NativeWindow).__e5ProbeSeen === true,
         undefined, { timeout: 15_000 });
@@ -220,12 +239,12 @@ test('schematic Follow and scoped two-way native cross-probe in the classroom sh
     }
 
     const observerBefore = await sb.evaluate(async () =>
-      (JSON.parse(await (window as NativeWindow).Module.kicadCollabGetSelectionFull()) as { uuids: string[] }).uuids);
+      (JSON.parse(await (window as NativeWindow).Module!.kicadCollabGetSelectionFull()) as { uuids: string[] }).uuids);
     const pcb = await probe(a, sa, 'Schematic → PCB', 'r1', false);
     await probe(a, pcb, 'PCB → Schematic', 'r2', true);
     assert.equal(await button(b, 'Schematic').getAttribute('aria-current'), 'page');
     assert.deepEqual(await sb.evaluate(async () =>
-      (JSON.parse(await (window as NativeWindow).Module.kicadCollabGetSelectionFull()) as { uuids: string[] }).uuids),
+      (JSON.parse(await (window as NativeWindow).Module!.kicadCollabGetSelectionFull()) as { uuids: string[] }).uuids),
     observerBefore, 'A different authenticated user received a local cross-probe selection');
     for (const client of clients) {
       assert.deepEqual(client.pageErrors, []);

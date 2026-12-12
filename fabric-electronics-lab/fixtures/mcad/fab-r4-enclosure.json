@@ -1,0 +1,32 @@
+{
+  "schema": "fabric-lab-enclosure/v1",
+  "units": "mm",
+  "cavityXYMm": [-0.75, -55.75, 80.75, 0.75],
+  "wallThicknessMm": 2.0,
+  "floorZMm": -6.0,
+  "lidZMm": 12.0,
+  "minimumWallClearanceMm": 0.5,
+  "holeToleranceMm": 0.01,
+  "standoffOuterDiameterMm": 6.5,
+  "standoffDrillDiameterMm": 3.2,
+  "standoffs": [
+    { "reference": "H1", "stepXYMm": [4, -4] },
+    { "reference": "H2", "stepXYMm": [76, -4] },
+    { "reference": "H3", "stepXYMm": [76, -51] },
+    { "reference": "H4", "stepXYMm": [4, -51] }
+  ],
+  "usbCutout": {
+    "reference": "J1",
+    "connectorMatingCenterLocalMm": [2.975, 6.1],
+    "boardEdgeXMm": 0.0,
+    "centerYStepMm": -26,
+    "widthMm": 10.5,
+    "minimumZMm": 0.8,
+    "maximumZMm": 5.5,
+    "centerToleranceMm": 0.01,
+    "matingGaugeWidthMm": 8.4,
+    "matingGaugeHeightMm": 2.6,
+    "matingAxisZMm": 2.7,
+    "maximumRecessMm": 3.0
+  }
+}

@@ -40,6 +40,9 @@ export interface KitPolicy {
 }
 
 export const starterKit = JSON.parse(await readFile(new URL('./starter-kit.json', import.meta.url), 'utf8')) as StarterKit;
+const fabR4Kit = JSON.parse(await readFile(new URL('./fab-r4-kit.json', import.meta.url), 'utf8')) as
+  Omit<StarterKit, 'library_commits'> & { shared_part_ids: string[] };
+
 const tagPattern = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const kitRoute = /^\/api\/v1\/(?:projects|electronics_projects)\/([^/]+)\/kit-policy$/;
 const projectKitRoles = ['owner', 'tutor'] as const;
@@ -50,14 +53,21 @@ export async function migrateCatalog(pool: Pool): Promise<void> {
   try {
     await db.query('BEGIN');
     await db.query(schema);
-    await db.query(
-      'INSERT INTO course_kits (tag,name,kicad_library_version) VALUES ($1,$2,$3) ON CONFLICT (tag) DO NOTHING',
-      [starterKit.tag, starterKit.name, starterKit.kicad_library_version],
-    );
-    await db.query(
-      'INSERT INTO parts_catalog SELECT * FROM jsonb_populate_recordset(NULL::parts_catalog, $1::jsonb) ' +
-        'ON CONFLICT(id) DO NOTHING', [JSON.stringify(starterKit.parts)],
-    );
+    for (const kit of [starterKit, fabR4Kit]) {
+      await db.query(
+        'INSERT INTO course_kits (tag,name,kicad_library_version) VALUES ($1,$2,$3) ON CONFLICT (tag) DO NOTHING',
+        [kit.tag, kit.name, kit.kicad_library_version],
+      );
+      await db.query(
+        'INSERT INTO parts_catalog SELECT * FROM jsonb_populate_recordset(NULL::parts_catalog, $1::jsonb) ' +
+          'ON CONFLICT(id) DO NOTHING', [JSON.stringify(kit.parts)],
+      );
+      const members = [...kit.parts.map(part => part.id), ...('shared_part_ids' in kit ? kit.shared_part_ids : [])];
+      await db.query(
+        'INSERT INTO course_kit_parts (kit_tag,part_id) SELECT $1,id FROM unnest($2::text[]) AS id ON CONFLICT DO NOTHING',
+        [kit.tag, members],
+      );
+    }
     await db.query('COMMIT');
   } catch (error) {
     await db.query('ROLLBACK');
@@ -99,7 +109,8 @@ async function listParts(pool: Pool, params: URLSearchParams) {
   const limit = pageNumber(params, 'limit', 50, 1, 200);
   const offset = pageNumber(params, 'offset', 0, 0, 10000);
   const { rows } = await pool.query<CatalogPart>(
-    'SELECT * FROM parts_catalog WHERE ($1::text IS NULL OR course_kit_tag=$1) ' +
+    'SELECT p.* FROM parts_catalog p WHERE ($1::text IS NULL OR EXISTS (SELECT 1 FROM course_kit_parts k ' +
+      'WHERE k.part_id=p.id AND k.kit_tag=$1)) ' +
       'AND ($2::boolean IS NULL OR hand_solderable=$2) AND ($3::text IS NULL OR approval_status=$3) ' +
       'AND ($4::text IS NULL OR lower(mpn)=lower($4)) AND ($5::text IS NULL OR lower(supplier_sku)=lower($5)) ' +
       'AND ($6::text IS NULL OR strpos(lower(concat_ws(\' \', name, manufacturer, mpn, supplier_sku, symbol_ref, ' +

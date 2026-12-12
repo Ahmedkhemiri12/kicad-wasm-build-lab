@@ -159,6 +159,11 @@ export async function makeSpiceAnalysis(workspace: Workspace, schematic: string,
   kicad: NativeCommand, ngspice: NativeCommand) {
   kicad(workspace, ['sch', 'export', 'netlist', '--format', 'spice', '-o', '/output/extracted.cir', '/input/' + schematic]);
   const source = await boundedRead(join(workspace.output, 'extracted.cir'), 1024 * 1024);
+  return simulateLinearSpice(workspace, source, analysis, ngspice, 'kicad-spice');
+}
+
+export async function simulateLinearSpice(workspace: Workspace, source: string, analysis: SpiceAnalysis,
+  ngspice: NativeCommand, nativeNetlistFormat: 'kicad-spice' | 'kicadsexpr-subcircuit') {
   const { deck, actual, componentCount } = safeNativeNetlist(source, analysis);
   await writeFile(join(workspace.output, 'circuit.cir'), deck, { flag: 'wx', mode: 0o400 });
   ngspice(workspace, ['-n', '-b', '-r', '/output/result.raw', '/output/circuit.cir']);
@@ -168,7 +173,7 @@ export async function makeSpiceAnalysis(workspace: Workspace, schematic: string,
     throw new Error('AC sweep returned non-increasing frequencies');
   const result = {
     schema: 'fabric-electronics-spice/v1',
-    nativeNetlistFormat: 'kicad-spice',
+    nativeNetlistFormat,
     simulator: 'ngspice',
     deckSha256: hashBytes(Buffer.from(deck)),
     analysis,

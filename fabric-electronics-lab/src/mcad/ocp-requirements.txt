@@ -1,0 +1,2 @@
+cadquery-ocp-novtk==7.9.3.1.1 --hash=sha256:235c66c8e0a793ae329a4c22e2f63b80a3a706494b431ec4f9608f69ee7c9664
+cadquery-ocp-proxy==7.9.3.1.1 --hash=sha256:ca4164ec4b54956d9fc3e68c67d555b5486cb963c2f71e18df005ba16b921c91

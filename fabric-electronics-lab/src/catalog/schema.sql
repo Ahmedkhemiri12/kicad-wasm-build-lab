@@ -29,3 +29,16 @@ CREATE INDEX IF NOT EXISTS parts_catalog_sku_index ON parts_catalog (lower(suppl
 
 ALTER TABLE electronics_projects ADD COLUMN IF NOT EXISTS allowed_kit_only boolean NOT NULL DEFAULT false;
 ALTER TABLE electronics_projects ADD COLUMN IF NOT EXISTS course_kit_tag text REFERENCES course_kits(tag);
+
+
+CREATE TABLE IF NOT EXISTS course_kit_parts (
+    kit_tag text NOT NULL REFERENCES course_kits(tag),
+    part_id text NOT NULL REFERENCES parts_catalog(id),
+    PRIMARY KEY (kit_tag, part_id)
+);
+
+CREATE INDEX IF NOT EXISTS course_kit_parts_identity_index ON course_kit_parts (part_id, kit_tag);
+
+INSERT INTO course_kit_parts (kit_tag,part_id)
+SELECT course_kit_tag,id FROM parts_catalog
+ON CONFLICT DO NOTHING;

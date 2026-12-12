@@ -6,7 +6,7 @@ on:
       profile:
         type: choice
         description: Qualification profile
-        options: [shell-fixes, board, benchmark, mechanical, all]
+        options: [shell-fixes, board, benchmark, mechanical, kernel, all]
         default: all
 
 permissions:
@@ -102,7 +102,7 @@ jobs:
         run: bash scripts/prepare-native-reference.sh "$E5_E6_EVIDENCE/native-reference"
 
       - name: Prepare pinned mechanical verification kernel
-        if: matrix.profile == 'mechanical'
+        if: matrix.profile == 'mechanical' || matrix.profile == 'kernel'
         run: |
           sudo apt-get install -y --no-install-recommends python3-venv
           python3 -m venv "$RUNNER_TEMP/e6-ocp"

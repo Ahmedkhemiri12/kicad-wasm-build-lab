@@ -61,7 +61,8 @@ export async function nativeEditorFrame(client: Client, tool: string, filename: 
 }
 
 export async function importBrowser(browser: Browser, engine: string, name: string,
-  denied: { owner: string; kind: string; url: string }[], csp: { owner: string; directive: string; blocked: string }[]): Promise<Client> {
+  denied: { owner: string; kind: string; url: string }[], csp: { owner: string; directive: string; blocked: string }[],
+  { preserveHttpCache = false } = {}): Promise<Client> {
   const context = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: 'block', acceptDownloads: true,
     viewport: { width: 1440, height: 980 } });
   const report = (kind: string, url: string) => denied.push({ owner: name, kind, url });
@@ -93,7 +94,13 @@ export async function importBrowser(browser: Browser, engine: string, name: stri
       void reporter.__e4sCsp(event.effectiveDirective, event.blockedURI);
     });
   })();` });
-  await context.route('**/*', async route => {
+  if (preserveHttpCache) {
+    // The browser is launched with a deny proxy when HTTP routing is disabled.
+    // Using Playwright HTTP routes disables the browser's HTTP cache.
+    context.on('request', request => {
+      if (new URL(request.url()).origin !== origin) report('HTTP', request.url());
+    });
+  } else await context.route('**/*', async route => {
     const destination = new URL(route.request().url());
     if (destination.origin === origin) return route.continue();
     report('HTTP', destination.href);
@@ -139,8 +146,9 @@ export async function importBrowser(browser: Browser, engine: string, name: stri
   return client;
 }
 
-export async function login(client: Client, id: string, token: string, evidence: string, projectName: string) {
-  const response = await client.page.goto(origin + '/workspace?project=' + id);
+export async function login(client: Client, id: string, token: string, evidence: string, projectName: string,
+  initialTool?: 'pcb') {
+  const response = await client.page.goto(origin + '/workspace?project=' + id + (initialTool ? '&tool=' + initialTool : ''));
   assert.equal(response?.status(), 200);
   const policy = assertHeaders(await response!.allHeaders());
   assert(await client.page.evaluate(() => window.crossOriginIsolated && window.isSecureContext));
