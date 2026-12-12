@@ -193,7 +193,7 @@ try {
     ...results.snapshots.map(snapshot=>'- Revision ' + snapshot.generation + ' manifest SHA-256 `' + snapshot.manifestSha256 + '`.'),
     ...metrics.map(row=>'- ' + row.engine + ' ' + row.scenario + ': ' + (row.peakRssKiB/1024).toFixed(2) + ' MiB peak process-tree RSS, '
       + row.warmMs.toFixed(2) + ' ms warm load. WASM transfer cold/warm ' + row.coldWasmTransfer + ' / ' + row.warmWasmTransfer + ' bytes.'),
-    ...(results.review?.edits.map(row=>'- Firefox → Chromium ' + row.tool + ' native edit: ' + row.ms.toFixed(2) + ' ms.') ?? []),
+    ...(results.review?.edits.map(row=>'- ' + row.direction + ' ' + row.tool + ' native edit: ' + row.ms.toFixed(2) + ' ms.') ?? []),
     '',
     ...(errors.length ? ['## Failed or unavailable checks','',...errors.map(row=>'- ' + row.check + ' — ' + row.error.split('\n')[0]),''] : []),
     'The JSON and native job folders contain the recorded inputs, rule findings, timings, hashes and artifact bytes.',

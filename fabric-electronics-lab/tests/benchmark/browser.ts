@@ -185,13 +185,23 @@ function replaceProperty(expression: string, name: string, next: string, require
   return expression.replace(existing, (_field,prefix) => prefix + JSON.stringify(next));
 }
 
-async function qualifyChange(author: Frame, peer: Frame, target: Target) {
+const original = {value:'10k',mpn:'0805W8F1002T5E',sku:'C17414'};
+const replacement = {value:'4.7k',mpn:'0805W8F4701T5E',sku:'C17673'};
+const placementStart = (expression: string) => expression.trim().startsWith('(lib_symbols')
+  ? expression.lastIndexOf('(symbol ') : 0;
+
+async function qualifyChange(author: Frame, peer: Frame, target: Target,
+  beforeValue = original, afterValue = replacement) {
   const before = await blob(author,target.uuid);
-  assert.match(before,/\(\s*property\s+"Value"\s+"10k"/);
-  let changed = replaceProperty(before,'Value','4.7k',true);
-  changed = replaceProperty(changed,'MPN','0805W8F4701T5E',target.kind === 'symbol');
+  const startOfItem = placementStart(before);
+  const placement = before.slice(startOfItem);
+  const parsed = parseSexpr(placement, target.kind);
+  assert.equal(property(parsed,'Value'),beforeValue.value);
+  let changed = replaceProperty(placement,'Value',afterValue.value,true);
+  changed = replaceProperty(changed,'MPN',afterValue.mpn,target.kind === 'symbol');
   changed = replaceProperty(changed,'Supplier','lcsc',target.kind === 'symbol');
-  changed = replaceProperty(changed,'Supplier SKU','C17673',target.kind === 'symbol');
+  changed = replaceProperty(changed,'Supplier SKU',afterValue.sku,target.kind === 'symbol');
+  changed = before.slice(0,startOfItem) + changed;
   const start = performance.now();
   const queued = await author.evaluate(async sexpr => JSON.parse(await
     (window as Window & {Module?:NativeModule}).Module!.kicadPluginEditItems(JSON.stringify({
@@ -209,8 +219,11 @@ async function qualifyChange(author: Frame, peer: Frame, target: Target) {
   assert.deepEqual(result.changed,[target.uuid]);
   assert.deepEqual(result.added,[]);
   assert.deepEqual(result.removed,[]);
-  await observe(async () => /\(\s*property\s+"Value"\s+"4\.7k"/.test(await blob(peer,target.uuid))
-    ? true : undefined,'R51 value on the remote native editor');
+  await observe(async () => {
+    const observed = await blob(peer,target.uuid);
+    return observed.slice(placementStart(observed)).match(/\(\s*property\s+"Value"\s+"([^"]+)"/)?.[1] === afterValue.value
+      ? true : undefined;
+  },'R51 value on the remote native editor');
   return {tool:target.tool, item:target.uuid, ms:performance.now()-start, operation:result};
 }
 
@@ -244,8 +257,10 @@ export async function benchmarkCollaborate(options: {harness:Harness;service:Pro
       if (target.tool === 'Schematic') await client.page.getByRole('combobox',{name:'Schematic sheet'}).selectOption(target.file);
       return nativeEditorFrame(client,target.tool,target.file,target.uuid);
     }));
-    await both(pcb);
+    const [studentPcb,tutorPcb] = await both(pcb);
     await Promise.all([checkDrive(a,true),checkDrive(b,false)]);
+    const preview = await qualifyChange(studentPcb,tutorPcb,pcb);
+    await qualifyChange(studentPcb,tutorPcb,pcb,replacement,original);
     async function annotate(targetKind: string,targetRef: string, text: string) {
       await b.page.getByLabel('Anchor type').selectOption(targetKind);
       await b.page.getByLabel('Anchor reference').fill(targetRef);
@@ -297,7 +312,11 @@ export async function benchmarkCollaborate(options: {harness:Harness;service:Pro
       assert(client.sockets.some(socket => socket.rooms.some(room => room.endsWith(sensorSheet)) && socket.outgoing > 1));
     }
     await a.page.screenshot({path:join(evidence,'fab-r4-review-revision-2.png')});
-    return {snapshot, annotations, edits:[editedPcb,editedSch],audit};
+    return {snapshot, annotations, edits:[
+      {...preview,direction:'Chromium → Firefox'},
+      {...editedPcb,direction:'Firefox → Chromium'},
+      {...editedSch,direction:'Firefox → Chromium'},
+    ],audit};
   } finally {
     await writeFile(join(evidence,'benchmark-browsers.json'),JSON.stringify({metrics,clients:clients.map(collectBrowser),
       network:harness.network},null,2) + '\n');

@@ -124,6 +124,15 @@ jobs:
         run: |
           mkdir -p "$E5_E6_EVIDENCE"
           cd "$E5_E6_EVIDENCE"
+          case "$E5_PROFILE" in
+            shell-fixes) report=00_shell_fixes.md ;;
+            board|benchmark) report=01_fab_r4_benchmark.md ;;
+            mechanical) report=02_ecad_mcad_handshake.md ;;
+            *) report= ;;
+          esac
+          if [[ -n $report && ! -f $report ]]; then
+            printf '# %s\n\n**FAIL**\n\nQualification did not finish. See the job log and any retained preparation evidence.\n' "$E5_PROFILE" > "$report"
+          fi
           find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -r -0 sha256sum > SHA256SUMS
           sha256sum -c SHA256SUMS
           for report in 0*.md; do
