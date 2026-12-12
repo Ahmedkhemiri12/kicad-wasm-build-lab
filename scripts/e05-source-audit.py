@@ -37,4 +37,5 @@ for path in paths:
     "note": "Lexical candidates include docs links, optional settings, templates and comments. Browser traces identify attempted runtime use.",
     "literals": {url: sorted(locations) for url, locations in sorted(results.items())},
 }, indent=2) + "\n", encoding="utf-8")
+print("E05_STATIC_URLS " + json.dumps({url: sorted(locations) for url, locations in sorted(results.items())}))
 print(f"Static audit recorded {len(results)} distinct non-loopback HTTP or WebSocket literals to {out.name}.")

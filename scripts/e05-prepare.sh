@@ -7,11 +7,14 @@ set -euo pipefail
 mkdir -p "$E05_EVIDENCE"
 bootstrap="$RUNNER_TEMP/qualification-pnpm"
 npm install --prefix "$bootstrap" --no-audit --no-fund --save-exact pnpm@10.33.0
+export PATH="$bootstrap/node_modules/.bin:$PATH"
+export TURBO_TELEMETRY_DISABLED=1
 pnpm="$bootstrap/node_modules/.bin/pnpm"
 test "$("$pnpm" --version)" = 10.33.0
 
 export VITE_API_BASE_URL="$E05_ORIGIN"
-export VITE_APP_URL="$E05_ORIGIN"
+unset VITE_APP_URL
+export VITE_GIT_SHA=ad61129194b6ab81250d13692797ca4657729373
 export VITE_BACKEND=reference
 export VITE_PROJECT_SOURCE=remote VITE_DOC_SOURCE=api
 export VITE_LIBS_SOURCE=remote VITE_MODELS_SOURCE=off
@@ -32,8 +35,8 @@ run_with_log() {
 }
 
 python3 scripts/e05-source-audit.py "$SOURCE_DIR" "$E05_EVIDENCE"
-env | LC_ALL=C sort | grep '^VITE_' > "$E05_EVIDENCE/frontend-config.txt"
+env | LC_ALL=C sort | grep -E '^VITE_(API_BASE_URL|GIT_SHA|BACKEND|PROJECT_SOURCE|DOC_SOURCE|LIBS_SOURCE|MODELS_SOURCE|WASM_ROOT|YJS_PROVIDER|YJS_ENDPOINT|ALLOW_USER_OVERRIDE)=' > "$E05_EVIDENCE/frontend-config.txt"
 run_with_log "$pnpm" --dir "$SOURCE_DIR/web" install --frozen-lockfile
-run_with_log "$pnpm" --dir "$SOURCE_DIR/web" exec turbo run build --filter=@pcbjam/standalone
+run_with_log "$pnpm" --dir "$SOURCE_DIR/web" exec turbo run build --filter=@pcbjam/standalone --env-mode=loose
 test -s "$SOURCE_DIR/web/standalone/dist/index.html"
 printf 'Standalone production build completed. The editor WASM was restored from cache.\n' | tee -a "$E05_EVIDENCE/standalone-build.log"

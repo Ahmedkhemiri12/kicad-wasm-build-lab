@@ -6,8 +6,8 @@ on:
       gate:
         description: Qualification profile
         type: choice
-        options: [preflight]
-        default: preflight
+        options: [preflight, A, B, C, all]
+        default: all
 
 permissions:
   contents: read
