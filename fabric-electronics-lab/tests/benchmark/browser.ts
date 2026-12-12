@@ -73,6 +73,8 @@ export async function makeBenchmarkBrowser() {
   });
   proxy.on('connect', (req,socket) => {
     network.proxy.push({method:'CONNECT',host:req.url ?? ''});
+    // A browser can close a refused tunnel before reading its denial response.
+    socket.on('error', () => socket.destroy());
     socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
   });
   await new Promise<void>((ok, fail) => {
