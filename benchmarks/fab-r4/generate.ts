@@ -479,6 +479,11 @@ const route = routeBoard(dimensions.width, dimensions.height, placementSites,
     { from: ['R1', '2'], to: ['R2', '1'], corners: [] },
     { from: ['R2', '1'], to: ['U1', '3'], corners: [[58.1975, 27.635]] },
     { from: ['R3', '1'], to: ['U1', '4'], corners: [[57.1875, 28.905]] },
+  ], [
+    { pin: ['U5', '12'], at: [34.2, 21.24] },
+    { pin: ['U3', '20'], at: [34.56, 27] },
+    { pin: ['U6', '2'], at: [19.44, 18.36] },
+    { pin: ['U5', '3'], at: [31.5, 21.24] },
   ]);
 const paths: List[] = [
   ...route.tracks.map((track, i): List => ['segment', point('start', track.a), point('end', track.b), ['width', round(track.width)],
@@ -631,6 +636,7 @@ const metadata = {
     routeLengthMm: Number(route.tracks.reduce((acc, track) => acc + Math.hypot(track.a[0] - track.b[0], track.a[1] - track.b[1]), 0).toFixed(3)),
     generatorUnrouted: route.incomplete.map(item => ({ net: netName(item.net), pin: item.pin })),
     fixedConnections: route.fixedConnections,
+    routingCandidates: route.candidates, selectedRoutingCandidate: route.selectedCandidate,
   },
 };
 await writeFile(join(out, 'benchmark.json'), JSON.stringify(metadata, null, 2) + '\n');
