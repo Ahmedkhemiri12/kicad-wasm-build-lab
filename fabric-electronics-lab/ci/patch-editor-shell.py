@@ -11,7 +11,8 @@ cross_app = '          (tool === "pcbnew" || tool === "eeschema" || tool === "pl
 comments = '          (tool === "pcbnew" || tool === "eeschema") && !collabOptOut'
 local_comments = '    const startComments = (doc: import("yjs").Doc | undefined, docPath: string) => {\n'
 sidecar_rooms = '        if (!readOnly && !collabOptOut && yjsProviderConfig().kind !== "none") {'
-for anchor in [clear, expose, cross_app, comments, local_comments, sidecar_rooms]:
+cross_probe = '        const crossProbe = isProbeTool(tool)\n'
+for anchor in [clear, expose, cross_app, comments, local_comments, sidecar_rooms, cross_probe]:
     if source.count(anchor) != 1:
         raise RuntimeError(f"Unexpected pinned editor context at {anchor!r}")
 source = source.replace(clear, '''      if (!awareness) {
@@ -26,6 +27,8 @@ source = source.replace(local_comments, local_comments +
     '      if (import.meta.env.VITE_ELECTRONICS_SHELL === "1") return;\n')
 source = source.replace(sidecar_rooms, sidecar_rooms.replace(
     '!readOnly', 'import.meta.env.VITE_ELECTRONICS_SHELL !== "1" && !readOnly'))
+source = source.replace(cross_probe, cross_probe.replace(
+    'isProbeTool(tool)', 'import.meta.env.VITE_ELECTRONICS_SHELL !== "1" && isProbeTool(tool)'))
 source = source.replace(expose, expose + '''      if (import.meta.env.VITE_ELECTRONICS_SHELL === "1") {
         Object.assign(win, {
           __electronicsShell: {
