@@ -53,8 +53,8 @@ export const placementPlan: Placement[] = [
     1: 'BUCK_BOOT', 2: 'VM24', 3: 'BUCK_EN', 4: 'BUCK_RT', 5: 'BUCK_FB', 6: 'BUCK_COMP',
     7: 'GND', 8: 'BUCK_SW', 9: 'GND',
   }),
-  power('R1', 'r100k', [58, 18], two('VM24', 'BUCK_EN')),
-  power('R2', 'r10k', [58, 21], two('BUCK_EN', 'GND')),
+  power('R1', 'r100k', [56.3, 24.25], two('VM24', 'BUCK_EN')),
+  power('R2', 'r10k', [56.3, 26.65, 180], two('BUCK_EN', 'GND')),
   power('R3', 'r100k', [56, 27], two('BUCK_RT', 'GND')),
   power('C3', 'c100n', [65, 25], two('BUCK_BOOT', 'BUCK_SW')),
   power('D3', 'flyback', [69, 24], two('BUCK_SW', 'GND')),
@@ -107,7 +107,7 @@ export const placementPlan: Placement[] = [
   mcu('R15', 'r1k', [47, 54], two('V3V3', 'POWER_ANODE')),
   mcu('D5', 'redLed', [58.7, 53], two('GND', 'POWER_ANODE')),
 
-  motor('U5', 'and', [33, 23], {
+  motor('U5', 'and', [33, 21.95], {
     1: 'M1_PWM', 2: 'ESTOP_ENABLE', 3: 'M1_ENABLED',
     4: 'M2_PWM', 5: 'ESTOP_ENABLE', 6: 'M2_ENABLED',
     7: 'GND', 8: 'M3_ENABLED', 9: 'M3_PWM', 10: 'ESTOP_ENABLE',

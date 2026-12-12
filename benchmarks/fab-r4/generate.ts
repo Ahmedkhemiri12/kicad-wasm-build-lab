@@ -451,7 +451,7 @@ function boardFootprint(item: Placement): List {
 
 const candidateFootprints = new Map([...bindings].filter(([, binding]) => binding.footprint)
   .map(([key, binding]) => [key, binding.footprint!] as const));
-const fixedPlacements = new Set(['J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'J7', 'J8', 'J9', 'C1', 'U3', 'SW2']);
+const fixedPlacements = new Set(['J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'J7', 'J8', 'J9', 'C1', 'U1', 'U3', 'U5', 'R1', 'R2', 'SW2']);
 const physicalPlacement = placeFootprints(placementPlan, candidateFootprints,
   dimensions.width, dimensions.height,
   holes.map(hole => box(hole.x, hole.y, hole.keepout / 2, hole.keepout / 2)), fixedPlacements);
@@ -501,7 +501,7 @@ const silk: List[] = [
     ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]]),
 ];
 const silkConflicts = positionSilkReferences(footprints, silk, placementSites, dimensions.width, dimensions.height,
-  holes.map(hole => box(hole.x, hole.y, hole.drill / 2 + 0.1, hole.drill / 2 + 0.1)), new Map<string, Point>([['R1', [59.5, 15.75]], ['U11', [51.25, 13.75]]]));
+  holes.map(hole => box(hole.x, hole.y, hole.drill / 2 + 0.1, hole.drill / 2 + 0.1)), new Map<string, Point>([['R1', [57.6, 22.3]], ['U11', [51.25, 13.75]], ['R44', [58.75, 14.25]]]));
 const stackup = [
   '(setup (stackup',
   '(layer "F.SilkS" (type "Top Silk Screen")) (layer "F.Paste" (type "Top Solder Paste"))',
