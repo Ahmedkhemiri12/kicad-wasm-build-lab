@@ -7,6 +7,10 @@ on:
         description: Exact editor-result-v1 cache key from a completed build summary
         required: true
         type: string
+      native_roundtrip:
+        description: Re-save the PCB and schematic in native KiCad 10.0.7 and reopen in the browser
+        default: false
+        type: boolean
   workflow_run:
     workflows: ['Editor WASM feasibility']
     types: [completed]
@@ -31,7 +35,7 @@ jobs:
             github.event.workflow_run.head_repository.full_name == github.repository &&
             github.event.workflow_run.head_branch == 'main')) }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 85
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.native_roundtrip && 95 || 85 }}
     env:
       SOURCE_DIR: ${{ github.workspace }}/upstream
       ARTIFACTS_DIR: ${{ github.workspace }}/artifacts/editor
@@ -81,9 +85,10 @@ jobs:
         id: verify
         env:
           EXACT_CACHE_HIT: ${{ steps.build-cache.outputs.cache-hit }}
+          NATIVE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.native_roundtrip }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os
+          import hashlib, json, os, re
           from pathlib import Path
           if os.environ['EXACT_CACHE_HIT'] != 'true':
               raise SystemExit('The requested exact build cache was not restored.')
@@ -130,6 +135,28 @@ jobs:
               'verified_files': inventory['files'], 'runtime_tested': False
           }, indent=2) + '\n')
           print(f'Verified {len(observed)} editor files from the exact successful build cache.')
+          if os.environ['NATIVE_REQUESTED'] == 'true':
+              def read_resource_file(path):
+                  try:
+                      with path.open(encoding='ascii', errors='replace') as handle:
+                          content = handle.read(1024 * 1024 + 1)
+                      return content if len(content) <= 1024 * 1024 else ''
+                  except OSError:
+                      return ''
+              editor = evidence / 'editor'
+              timing = read_resource_file(editor / 'editor.time.txt')
+              peak = re.search(r'^\s*Maximum resident set size \(kbytes\):\s*([0-9]+)\s*$', timing, re.MULTILINE)
+              if peak:
+                  print(f'Editor GNU time maximum RSS: {peak[1]} KiB (per process).')
+              else:
+                  print('Editor GNU time maximum RSS evidence unavailable.')
+              sampled = read_resource_file(editor / 'resources-sampled.txt')
+              # Each Mem line from free -b ends with the available-memory field.
+              available = [int(value) for value in re.findall(r'^Mem:[ \t]+(?:[0-9]+[ \t]+){5}([0-9]+)[ \t]*$', sampled, re.MULTILINE)]
+              if available:
+                  print(f'Minimum sampled host MemAvailable: {min(available)} bytes ({len(available)} samples).')
+              else:
+                  print('Sampled host MemAvailable evidence unavailable.')
           PY
 
       - name: Acquire the matching public source and test fixtures
@@ -153,30 +180,44 @@ jobs:
           node --version > "$SMOKE_EVIDENCE_DIR/node-version.txt"
           npx --no-install playwright --version > "$SMOKE_EVIDENCE_DIR/playwright-version.txt"
 
+      - name: Prepare the signed native KiCad 10.0.7 reference
+        id: native
+        if: github.event_name == 'workflow_dispatch' && inputs.native_roundtrip
+        timeout-minutes: 12
+        run: bash scripts/prepare-native-reference.sh "$SMOKE_EVIDENCE_DIR/native-reference"
+
       - name: Exercise the editor in Chromium with external browser requests blocked
         id: chromium
-        timeout-minutes: 15
+        timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.native_roundtrip && 20 || 15 }}
+        env:
+          NATIVE_KICAD_APP_RUN: ${{ steps.native.outputs.apprun }}
         run: |
           sudo unshare --net -- bash -c '
             ip link set lo up
             exec runuser -u "$1" -- env SMOKE_NETWORK_ISOLATED=1 BUILD_EVIDENCE_DIR="$2" \
+              NATIVE_KICAD_APP_RUN="$9" \
               xvfb-run -a "$3" "$4" "$5" "$6" "$7" "$8"
           ' bash "$(id -un)" "$BUILD_EVIDENCE_DIR" "$(command -v node)" \
             "$GITHUB_WORKSPACE/scripts/smoke-editor.mjs" "$SOURCE_DIR" "$ARTIFACTS_DIR" \
-            "$SMOKE_EVIDENCE_DIR/chromium" chromium
+            "$SMOKE_EVIDENCE_DIR/chromium" chromium "$NATIVE_KICAD_APP_RUN"
 
       - name: Exercise the editor in Firefox with external browser requests blocked
         id: firefox
-        if: always() && steps.verify.outcome == 'success' && steps.install.outcome == 'success'
-        timeout-minutes: 15
+        if: >-
+          ${{ always() && steps.verify.outcome == 'success' && steps.install.outcome == 'success' &&
+              (github.event_name != 'workflow_dispatch' || !inputs.native_roundtrip || steps.native.outcome == 'success') }}
+        timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.native_roundtrip && 20 || 15 }}
+        env:
+          NATIVE_KICAD_APP_RUN: ${{ steps.native.outputs.apprun }}
         run: |
           sudo unshare --net -- bash -c '
             ip link set lo up
             exec runuser -u "$1" -- env SMOKE_NETWORK_ISOLATED=1 BUILD_EVIDENCE_DIR="$2" \
+              NATIVE_KICAD_APP_RUN="$9" \
               xvfb-run -a "$3" "$4" "$5" "$6" "$7" "$8"
           ' bash "$(id -un)" "$BUILD_EVIDENCE_DIR" "$(command -v node)" \
             "$GITHUB_WORKSPACE/scripts/smoke-editor.mjs" "$SOURCE_DIR" "$ARTIFACTS_DIR" \
-            "$SMOKE_EVIDENCE_DIR/firefox" firefox
+            "$SMOKE_EVIDENCE_DIR/firefox" firefox "$NATIVE_KICAD_APP_RUN"
 
       - name: Bound the smoke receipts and publish the summary
         id: results
@@ -184,10 +225,12 @@ jobs:
         env:
           CHROMIUM_OUTCOME: ${{ steps.chromium.outcome }}
           FIREFOX_OUTCOME: ${{ steps.firefox.outcome }}
+          NATIVE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.native_roundtrip }}
+          NATIVE_PREP_OUTCOME: ${{ steps.native.outcome }}
           SMOKE_CACHE_KEY: editor-smoke-v1-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
         run: |
           python3 - <<'PY'
-          import os
+          import json, os
           from pathlib import Path
           root = Path(os.environ['SMOKE_EVIDENCE_DIR'])
           size = sum(p.stat().st_size for p in root.rglob('*')
@@ -202,6 +245,14 @@ jobs:
               out.write(f"- Chromium step: **{os.environ['CHROMIUM_OUTCOME']}**.\n")
               out.write(f"- Firefox step: **{os.environ['FIREFOX_OUTCOME']}**.\n")
               out.write('- Scope: local test harness using the exact compiled editor, in a process network namespace with only loopback, plus browser request guards. This is not full studio or native-desktop round-trip qualification.\n')
+              if os.environ['NATIVE_REQUESTED'] == 'true':
+                  out.write(f"- Native KiCad reference preparation: **{os.environ['NATIVE_PREP_OUTCOME']}**.\n")
+                  for browser in ('chromium', 'firefox'):
+                      path = root / browser / 'smoke-result.json'
+                      receipt = json.loads(path.read_text()) if path.is_file() else {}
+                      native = receipt.get('native_cli_roundtrip', {})
+                      passed = sum(case['status'] == 'PASS' for case in native.get('fixtures', []))
+                      out.write(f"- {browser} browser → native CLI → fresh browser: **{native.get('status', 'NOT_RUN')}** ({passed}/5 fixtures passed).\n")
               out.write(f'- Receipt bytes: **{size}**; result cache eligible: **{allowed}**. Inspect the cache save step for its actual outcome.\n')
               out.write(f'- Exact smoke receipt recovery key: `{key}`; restore path: `smoke-evidence`.\n')
               out.write('- No account artifact upload or paid runner is used.\n')

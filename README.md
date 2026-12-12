@@ -66,6 +66,29 @@ This verifies the editor test harness; it does not qualify the complete standalo
 studio, cross-device collaboration, simulation, or desktop KiCad interchange.
 The browser workflow saves bounded receipts in its own result cache.
 
+### Optional native CLI round trip
+
+Manually start **Editor browser runtime smoke**, supply the complete build result
+cache key, and enable `native_roundtrip`. It is off by default. The hosted runner
+verifies and extracts the official Linux KiCad 10.0.7 Lite AppImage. After the
+browser tests, each saved file is copied, re-saved by `kicad-cli`, and reopened in
+a fresh browser context inside the same loopback-only namespace. Each reopen
+must resolve the edited UUID at its previously observed position.
+
+The optional run covers five cases. It adds an embedded schematic symbol, a PCB
+with a custom pad stack and project file, and a hierarchical schematic with its
+child files to the two simple fixtures. The hierarchy check moves a root sheet
+item and checks the root's child references. The child files are staged with
+their original contents. The save operation tests selected items and references
+from these cases. Project-wide preservation remains a separate check.
+
+Receipts include fixture source hashes, the native CLI version, command outcomes,
+input and output SHA-256 values, and fresh-context observations. The workflow logs
+also report the editor build's GNU time maximum RSS and minimum sampled host
+available memory when those data sources are present in the exact build cache.
+The signed installer and extracted binaries stay on the disposable runner. The
+bounded smoke cache preserves the receipts and native-written fixture copies.
+
 The mandatory editor inventory is `kicad_editor.js`, `kicad_editor.wasm`, `wx.js`,
 `wx-dom.js`, and `images.tar.gz`. Any emitted runtime sidecars are preserved.
 The driver applies the same JS environment shim as the upstream Docker driver.
