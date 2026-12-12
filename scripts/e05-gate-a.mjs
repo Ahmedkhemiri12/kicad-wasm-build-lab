@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const project = '/default/projects/gate-a';
 const api = '/api/scopes/default/projects/gate-a/files';
@@ -117,6 +118,17 @@ function observe(page, network, phase) {
   }));
 }
 
+async function pollEditor(page, evaluate, arg, description, budget = 15_000) {
+  // Playwright's browser-side waitForFunction tests the Promise itself for truthiness.
+  const deadline = performance.now() + budget;
+  do {
+    const value = await page.evaluate(evaluate, arg);
+    if (value) return value;
+    await delay(100);
+  } while (performance.now() < deadline);
+  throw new Error(description + ' did not settle on ' + page.url());
+}
+
 async function openStandalone(page, baseURL, fixture) {
   await page.goto(new URL(project, baseURL).href, { waitUntil: 'domcontentloaded' });
   const url = new URL(project + '/' + fixture.file, baseURL);
@@ -130,7 +142,7 @@ async function openStandalone(page, baseURL, fixture) {
   assert(response.ok(), 'Standalone document GET returned ' + response.status());
   assert.equal(new URL(page.url()).pathname, url.pathname, 'Unexpected standalone editor path');
   await page.locator('#canvas').waitFor({ state: 'visible', timeout });
-  const open = await page.waitForFunction(async (uuid) => {
+  const editor = await pollEditor(page, async (uuid) => {
     const mod = window.Module;
     if (!mod?.kicadOpenFileBusy || !mod.kicadCollabGetPos || document.querySelector('div.inset-0.z-30')) {
       return false;
@@ -148,8 +160,7 @@ async function openStandalone(page, baseURL, fixture) {
     });
     const position = canvas && await mod.kicadCollabGetPos(uuid);
     return position ? { title: document.title, dialogs, canvas: canvas.id, position } : false;
-  }, fixture.uuid, { timeout });
-  const editor = await open.jsonValue();
+  }, fixture.uuid, 'Native fixture open', timeout);
   assert.equal(editor.dialogs.length, 0,
     'Native modal blocked opening the fixture: ' + JSON.stringify(editor));
   return { bytes: await response.body(), revision: await response.headerValue('x-pcbjam-file-revision'), editor };
@@ -171,8 +182,8 @@ async function canvasPoint(page, world) {
 }
 
 async function waitForSelection(page, uuid) {
-  await page.waitForFunction(async (id) => JSON.parse(await window.Module.kicadCollabGetSelection()).includes(id),
-    uuid, { timeout: 15_000 });
+  await pollEditor(page, async (id) => JSON.parse(await window.Module.kicadCollabGetSelection()).includes(id),
+    uuid, 'Native fixture selection');
 }
 
 async function editThroughUi(page, fixture, original) {
@@ -187,11 +198,11 @@ async function editThroughUi(page, fixture, original) {
     await page.keyboard.press('Control+a');
     await waitForSelection(page, fixture.uuid);
     await page.keyboard.press('r');
-    await page.waitForFunction(async (id) => {
+    await pollEditor(page, async (id) => {
       const item = JSON.parse(await window.Module.kicadCollabSnapshotItems()).added
         .find((entry) => entry.id === id || entry.sexpr?.includes(id));
       return Number(item?.sexpr.match(/\(lib_id\s+"[^"]+"\)\s*\(at\s+[-\d.]+\s+[-\d.]+\s+([-\d.]+)\)/)?.[1]) === 90;
-    }, fixture.uuid);
+    }, fixture.uuid, 'Native schematic rotation');
     return { rotation: await currentRotation(page, fixture.uuid) };
   }
 
@@ -211,11 +222,11 @@ async function editThroughUi(page, fixture, original) {
     await page.waitForTimeout(150);
   }
   await page.keyboard.press('Enter');
-  await page.waitForFunction(async ({ uuid, before }) => {
+  await pollEditor(page, async ({ uuid, before }) => {
     const [x, y] = (await window.Module.kicadCollabGetPos(uuid)).split(',').map(Number);
     const dx = x - before[0];
     return dx > 0 && Math.abs(y - before[1]) <= dx;
-  }, { uuid: fixture.uuid, before });
+  }, { uuid: fixture.uuid, before }, 'Native PCB move');
   return { before, after: await currentPosition(page, fixture.uuid) };
 }
 
