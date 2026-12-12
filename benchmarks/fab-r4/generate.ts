@@ -176,6 +176,44 @@ async function downloadModel(part: CatalogPart) {
   return path;
 }
 
+type FootprintVariant = { reason: string; footprint: List };
+const footprintVariants = new Map<string, FootprintVariant>();
+function variantFor(reference: string, original: List): List {
+  if (reference === 'RF_Module:ESP32-S3-WROOM-1') {
+    const footprint = structuredClone(original);
+    const keepout = fields(footprint, 'zone').find(zone => field(zone, 'keepout'));
+    assert(keepout, 'Expected ESP32-S3 vendor antenna keepout');
+    const active: Set<string> = new Set(copperLayers.map(copper => copper.name));
+    const layers = field(keepout, 'layers');
+    assert(layers, 'Expected ESP32-S3 vendor copper-layer mask');
+    layers.splice(1, layers.length - 1, ...layers.slice(1).filter(name => active.has(text(name))));
+    assert.equal(layers.length, 5);
+    footprintVariants.set(reference, { footprint, reason: 'Restrict antenna keepout layer mask to the four physical copper layers' });
+    return footprint;
+  }
+  if (reference === 'Connector_USB:USB_C_Receptacle_GCT_USB4085') {
+    const footprint = structuredClone(original);
+    // The PCB-edge datum is at y=6.1 mm in the stock footprint. Interior
+    // silkscreen ends 0.35 mm short of that datum, including stroke room.
+    const limit = 5.75;
+    const clipped: List = footprint.filter(node => {
+      if (!Array.isArray(node) || node[0] !== 'fp_line' || field(node, 'layer')?.[1] !== quote('F.SilkS')) return true;
+      const start = field(node, 'start')!, end = field(node, 'end')!;
+      const sy = Number(text(start[2])), ey = Number(text(end[2]));
+      if (sy > limit && ey > limit) return false;
+      if (sy <= limit && ey <= limit) return true;
+      const sx = Number(text(start[1])), ex = Number(text(end[1]));
+      const crossing = round(sx + (ex - sx) * (limit - sy) / (ey - sy));
+      const outside = sy > limit ? start : end;
+      outside.splice(1, 2, crossing, round(limit));
+      return true;
+    });
+    footprintVariants.set(reference, { footprint: clipped, reason: 'Trim silkscreen at the manufacturer PCB-edge datum, leaving pads and body unchanged' });
+    return clipped;
+  }
+  return original;
+}
+
 const bindings = new Map<string, BoundPart>();
 const modelPaths = new Map<string, Promise<string>>();
 const hardware = new Set(placementPlan.map(item => item.part));
@@ -188,7 +226,7 @@ for (const key of hardware) {
   const symbol = catalog.symbol_ref.startsWith('FabR4_Devices:') ? Promise.resolve(customSymbol(catalog)) : auth.symbol(catalog.symbol_ref);
   const [librarySymbol, footprint] = await Promise.all([symbol, auth.footprint(catalog), modelPaths.get(catalog.step_model)]);
   bindings.set(key, { catalog, symbolRef: catalog.symbol_ref, symbol: librarySymbol,
-    footprintRef: catalog.footprint_ref, footprint });
+    footprintRef: catalog.footprint_ref, footprint: variantFor(catalog.footprint_ref, footprint) });
 }
 bindings.set('flag', { catalog: null, symbolRef: 'power:PWR_FLAG', symbol: await auth.symbol('power:PWR_FLAG') });
 bindings.set('testpoint', {
@@ -350,7 +388,6 @@ function boardFootprint(item: Placement): List {
   const [x, y, angle = 0] = item.at;
   const rotation = angle * Math.PI / 180;
   const settings = new Set(['version', 'generator', 'generator_version', 'at', 'path', 'uuid', 'property', 'model', 'layer']);
-  if (!binding.catalog) settings.add('attr');
   const children = binding.footprint.slice(2).filter((node): node is List => Array.isArray(node) &&
     !settings.has(text(node[0]))).map((child, index) => withUuid(child, item.ref + '/' + index));
   for (const pad of children.filter(child => child[0] === 'pad')) {
@@ -390,7 +427,6 @@ function boardFootprint(item: Placement): List {
   return ['footprint', quote(binding.footprintRef), ['layer', quote('F.Cu')],
     ['at', round(x), round(y), String(angle)], ['uuid', uuid('footprint/' + item.ref)],
     ['path', quote(JSON.parse(sheetPath(item.sheet)) + '/' + JSON.parse(uuid('symbol/' + item.ref)))],
-    ...(!binding.catalog ? [['attr', 'smd', 'exclude_from_bom', 'exclude_from_pos_files']] : []),
     boardField('Reference', item.ref, refPos[0], refPos[1], true),
     boardField('Value', binding.catalog?.specs.value ?? 'TestPoint'),
     ...(binding.catalog ? [
@@ -402,25 +438,25 @@ function boardFootprint(item: Placement): List {
 
 const candidateFootprints = new Map([...bindings].filter(([, binding]) => binding.footprint)
   .map(([key, binding]) => [key, binding.footprint!] as const));
-const fixedPlacements = new Set(['J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'J7', 'J8', 'J9', 'C1', 'U3']);
+const fixedPlacements = new Set(['J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'J7', 'J8', 'J9', 'C1', 'U3', 'SW2']);
 const physicalPlacement = placeFootprints(placementPlan, candidateFootprints,
   dimensions.width, dimensions.height,
   holes.map(hole => box(hole.x, hole.y, hole.keepout / 2, hole.keepout / 2)), fixedPlacements);
 const footprints = placementPlan.filter(item => item.at).map(boardFootprint);
 for (const hole of holes) {
-  const remove = new Set(['version', 'generator', 'generator_version', 'at', 'path', 'uuid', 'property', 'model', 'layer', 'attr']);
+  const remove = new Set(['version', 'generator', 'generator_version', 'at', 'path', 'uuid', 'property', 'model', 'layer']);
   const children = holeFootprint.slice(2).filter((node): node is List => Array.isArray(node) &&
     !remove.has(text(node[0]))).map((child, index) => withUuid(child, hole.ref + '/' + index));
   footprints.push(['footprint', quote(pairOfMechanicalFootprints[1]), layer('F.Cu'),
     ['at', round(hole.x), round(hole.y)], ['uuid', uuid('hole/' + hole.ref)],
-    ['attr', 'through_hole', 'exclude_from_bom', 'exclude_from_pos_files'],
     boardField('Reference', hole.ref, 0, -3.1, true), boardField('Value', 'M3 NPTH'), ...children]);
 }
 console.log('Routing ' + placementSites.length + ' pad sites on ' + designNets.length + ' nets');
 const route = routeBoard(dimensions.width, dimensions.height, placementSites,
   [...holes.map(hole => ({ ...hole, radius: hole.keepout / 2 + 0.18 })),
     { x: 34, y: 51.375, radius: 0, halfWidth: 24.18, halfHeight: 3.805 }],
-  ['USB_D_P', 'USB_D_N', 'BUCK_SW', 'BUCK_BOOT', 'BUCK_FB', 'VM24', 'V5', 'V3V3'].map(name => netCodes.get(name)!));
+  ['USB_D_P', 'USB_D_N', 'BUCK_EN', 'BUCK_SW', 'BUCK_BOOT', 'BUCK_FB', 'VM24', 'V5', 'V3V3'].map(name => netCodes.get(name)!),
+  netCodes.get('GND')!);
 const paths: List[] = [
   ...route.tracks.map((track, i): List => ['segment', point('start', track.a), point('end', track.b), ['width', round(track.width)],
     layer(track.layer), ['net', quote(netName(track.net))], ['uuid', uuid('trace/' + i)]]),
@@ -444,9 +480,9 @@ const antenna: Point[] = [[10, 47.75], [58, 47.75], [58, 54.8], [10, 54.8]];
 for (const copper of copperLayers) zones.push(zone('', copper.name, antenna, 'Antenna copper keepout ' + copper.name, true));
 
 const silk: List[] = [
-  ['gr_text', quote('FAB-R4 CTRL  REV 1'), ['at', '55', '47', '0'], layer('F.SilkS'), ['uuid', uuid('silk/design')],
+  ['gr_text', quote('FAB-R4 R1'), ['at', '17', '52.8', '0'], layer('F.SilkS'), ['uuid', uuid('silk/design')],
     ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]],
-  ...[['+24V / GND', 64, 2], ['M1', 12, 1.5], ['M2', 25.2, 1.5], ['M3', 38.4, 1.5], ['M4', 51.6, 1.5],
+  ...[['+24V', 69, 10.1], ['GND', 65, 10.1], ['M1', 12, 1.5], ['M2', 25.2, 1.5], ['M3', 38.4, 1.5], ['M4', 51.6, 1.5],
     ['ESTOP NC', 54.9, 20.5], ['I2C', 22, 53.6]].map(([label, x, y]): List => [
     'gr_text', quote(String(label)), ['at', String(x), String(y), '0'], layer('F.SilkS'), ['uuid', uuid('silk/' + label)],
     ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]]),
@@ -524,7 +560,16 @@ for (const asset of auth.assets.values()) {
   const target = 'libraries/' + (symbol ? 'symbols/' : 'footprints/');
   const identity = directory.replace(/\.(?:kicad_symdir|pretty)$/, '');
   (symbol ? symbolTables : footprintTables).set(identity, target + directory);
-  await includeLibraryFile(target + sourcePath, await auth.assetBytes(asset.url), asset.url);
+  const bytes = await auth.assetBytes(asset.url);
+  const variant = symbol ? undefined : footprintVariants.get(identity + ':' + basename(sourcePath, '.kicad_mod'));
+  if (!variant) {
+    await includeLibraryFile(target + sourcePath, bytes, asset.url);
+    continue;
+  }
+  const exactSource = join(out, 'upstream-footprints', sourcePath);
+  await mkdir(dirname(exactSource), { recursive: true });
+  await writeFile(exactSource, bytes);
+  await includeLibraryFile(target + sourcePath, render(variant.footprint) + '\n', asset.url + ' | ' + variant.reason);
 }
 const writeLibTable = async (type: 'sym' | 'fp', table: ReadonlyMap<string, string>) => {
   const entries = [...table].sort(([a], [b]) => a.localeCompare(b)).map(([name, path]) => render(
@@ -551,7 +596,8 @@ const metadata = {
   origin: { boardXY: [0, 0], basis: 'upper-left outline corner' },
   connectors: { usb: { reference: 'J1', edge: 'west', alongEdgeMm: 26, footprintOrigin: [6.1, 23.025], angleDegrees: 270 },
     input: { reference: 'J2', edge: 'north' }, outputs: ['J4', 'J5', 'J6', 'J7'], i2c: 'J8', limits: 'J9', stop: 'J10' },
-  spice, physicalPlacement, silkConflicts, modelFiles: libraryFiles, projectLibraryFiles, librarySources: [...auth.assets.values()],
+  spice, physicalPlacement, silkConflicts, footprintVariants: [...footprintVariants].map(([reference, item]) => ({ reference, reason: item.reason })),
+  modelFiles: libraryFiles, projectLibraryFiles, librarySources: [...auth.assets.values()],
   components: placementPlan.filter(part => bindings.get(part.part)!.catalog).map(part => ({
     ref: part.ref, at: part.at, sheet: part.sheet, ...bindings.get(part.part)!.catalog, pins: part.pins,
   })),

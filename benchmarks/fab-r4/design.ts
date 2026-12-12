@@ -43,7 +43,7 @@ const motor = (ref: string, part: string, at: Position, pins: PinMap) => placeme
 const flag = (ref: string, sheet: SheetName, signal: string) => placement(ref, 'flag', sheet, { 1: signal });
 
 export const placementPlan: Placement[] = [
-  power('J2', 'terminal', [69.5, 5, 180], two('DC_IN_RAW', 'GND')),
+  power('J2', 'terminal', [69.5, 5.9, 180], two('DC_IN_RAW', 'GND')),
   power('D1', 'reverse', [66, 12], two('VM24', 'DC_IN_RAW')),
   power('D2', 'tvs', [74, 16, 90], two('VM24', 'GND')),
   power('C1', 'bulk', [65, 20], two('VM24', 'GND')),
@@ -100,7 +100,7 @@ export const placementPlan: Placement[] = [
   mcu('C10', 'c100n', [23, 36, 90], two('V3V3', 'GND')),
   mcu('C11', 'c10u', [20, 36, 90], two('V3V3', 'GND')),
   mcu('SW1', 'switch', [12, 39], two('MCU_EN', 'GND')),
-  mcu('SW2', 'switch', [12, 47], two('MCU_BOOT', 'GND')),
+  mcu('SW2', 'switch', [3.8, 14], two('MCU_BOOT', 'GND')),
   mcu('J3', 'header', [3.4, 33.3], { 1: 'GND', 2: 'V3V3', 3: 'UART_TX', 4: 'UART_RX' }),
   mcu('R14', 'r1k', [46, 47], two('STATUS_LED', 'STATUS_ANODE')),
   mcu('D4', 'greenLed', [45, 50.9], two('GND', 'STATUS_ANODE')),
@@ -143,7 +143,7 @@ for (let channel = 1; channel <= 4; channel++) {
   const x = 13 + (channel - 1) * 13.2;
   const output = 'M' + channel;
   placementPlan.push(
-    motor('J' + (channel + 3), 'terminal', [x + 1.75, 4.5, 180], two('VM24', output + '_DRAIN')),
+    motor('J' + (channel + 3), 'terminal', [x + 1.75, 5.4, 180], two('VM24', output + '_DRAIN')),
     motor('D' + (channel + 10), 'flyback', [x, 9.5], two('VM24', output + '_DRAIN')),
     motor('Q' + channel, 'mos', [x, 13], { 1: output + '_GATE', 2: output + '_SOURCE', 3: output + '_DRAIN' }),
     motor('R' + (channel + 30), 'r220', [x - 3.5, 13], two(output + '_DRIVER', output + '_GATE')),

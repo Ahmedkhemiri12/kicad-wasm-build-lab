@@ -54,8 +54,8 @@ function stockInk(footprint: Node[]) {
 }
 
 const offsets: Point[] = [];
-for (let dx = -15; dx <= 15; dx++) {
-  for (let dy = -15; dy <= 15; dy++) offsets.push([dx * 0.32, dy * 0.32]);
+for (let dx = -20; dx <= 20; dx++) {
+  for (let dy = -20; dy <= 20; dy++) offsets.push([dx * 0.32, dy * 0.32]);
 }
 offsets.sort(([ax, ay], [bx, by]) => Math.hypot(ax, ay) - Math.hypot(bx, by) || ay - by || ax - bx);
 

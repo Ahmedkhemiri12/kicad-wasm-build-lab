@@ -41,6 +41,7 @@ const viaRadius = 0.31;
 const trackSpacing = trackWidth + routeClearance;
 const viaTrackSpacing = viaRadius + trackWidth / 2 + routeClearance;
 const viaSpacing = viaRadius * 2 + routeClearance;
+const maxPlaneStub = 4;
 
 class Queue {
   private entries: Position[] = [];
@@ -143,6 +144,7 @@ class Router {
   private readonly previous: Int32Array;
   private readonly visited: Uint32Array;
   private generation = 0;
+  readonly missedSites = new Set<PadSite>();
   readonly result: RouteResult = { tracks: [], vias: [], incomplete: [] };
 
   constructor(private readonly width: number, private readonly height: number, private readonly keepouts: readonly Block[],
@@ -253,7 +255,8 @@ class Router {
       this.insideEdge(center, viaRadius) && this.outsideKeepouts(center, center, viaRadius);
   }
 
-  private path(starts: number[], ends: number[], net: number, excludedVias: ReadonlySet<number>): number[] | undefined {
+  private path(starts: number[], ends: number[], net: number, excludedVias: ReadonlySet<number>,
+    localCostLimit?: number): number[] | undefined {
     if (!starts.length || !ends.length) return undefined;
     const destinations = new Set(ends);
     const [targetX, targetY] = this.coordinates(ends[0]);
@@ -275,6 +278,7 @@ class Router {
       queue.push(start, distancePenalty + heuristic(sx, sy, this.back(start)));
     }
     const offer = (index: number, previous: number, next: number, h: number) => {
+      if (localCostLimit !== undefined && next > localCostLimit) return;
       if (this.visited[index] === generation && this.score[index] <= next) return;
       this.visited[index] = generation;
       this.score[index] = next;
@@ -305,7 +309,7 @@ class Router {
           heuristic(x + dx, y + dy, layer));
       }
       const other = 1 - layer;
-      if (!excludedVias.has(cell % this.plane) && this.canDropVia(x, y, net))
+      if (localCostLimit === undefined && !excludedVias.has(cell % this.plane) && this.canDropVia(x, y, net))
         offer(this.cell(x, y, other), cell, score + 10, heuristic(x, y, other));
     }
   }
@@ -393,13 +397,13 @@ class Router {
     }
   }
 
-  private record(path: number[], from: PadSite, to: PadSite, net: number) {
+  private record(path: number[], from: Point, to: Point, net: number) {
     const addTrack = (a: Point, b: Point, layer: number) => {
       if (a[0] === b[0] && a[1] === b[1]) return;
       this.result.tracks.push({ a, b, layer: layer ? 'B.Cu' : 'F.Cu', net, width: trackWidth });
       this.occupyTrack(a, b, layer, net);
     };
-    addTrack(point(from), this.boardPoint(path[0]), this.back(path[0]));
+    addTrack(from, this.boardPoint(path[0]), this.back(path[0]));
     let start = path[0];
     let last = start;
     let direction: number | undefined;
@@ -421,10 +425,32 @@ class Router {
       last = index;
     }
     addTrack(this.boardPoint(start), this.boardPoint(last), this.back(last));
-    addTrack(this.boardPoint(last), point(to), this.back(last));
+    addTrack(this.boardPoint(last), to, this.back(last));
+  }
+
+  tapGroundPlane(pad: PadSite) {
+    if (pad.through) return false;
+    const net = pad.net;
+    const origin = point(pad);
+    const starts = this.endpoints(pad, 0, net);
+    if (!starts.length) return false;
+    const ends: number[] = [];
+    this.forBounds(origin, origin, maxPlaneStub, (x, y) => {
+      if (sq(x * grid - origin[0]) + sq(y * grid - origin[1]) <= sq(maxPlaneStub) && this.canDropVia(x, y, net))
+        ends.push(this.cell(x, y, 0));
+    });
+    const path = this.path(starts, ends, net, new Set(), (maxPlaneStub - grid * 2) / grid);
+    if (!path) return false;
+    const landing = path[path.length - 1];
+    this.record(path, origin, this.boardPoint(landing), net);
+    // The F↔B plated via passes through In1.Cu. KiCad's signed refill and
+    // connectivity check must still establish contact with the actual plane.
+    this.occupyVia(landing, net);
+    return true;
   }
 
   connect(points: PadSite[], net: number) {
+    if (points.length < 2) return;
     // The first listed pin can be a dense package's buried pad. Start the
     // tree from the usable pin with the most ways to enter either layer.
     const seed = points.map((pad, index) => ({ index, anchors: this.endpoints(pad, 0, net).length +
@@ -457,20 +483,23 @@ class Router {
             if (!candidate) break;
             const conflict = this.conflictingVia(candidate);
             if (conflict !== undefined) { excluded.add(conflict); continue; }
-            this.record(candidate, source, target, net);
+            this.record(candidate, point(source), point(target), net);
             return true;
           }
         }
         return false;
       });
       if (succeeded) connected.push(target);
-      else this.result.incomplete.push({ net, pin: target.ref + '.' + target.number });
+      else {
+        this.missedSites.add(target);
+        this.result.incomplete.push({ net, pin: target.ref + '.' + target.number });
+      }
     }
   }
 }
 
 export function routeBoard(width: number, height: number, pads: readonly PadSite[], keepouts: readonly Block[],
-  priorityNets: readonly number[]) {
+  priorityNets: readonly number[], groundPlaneNet?: number) {
   const netSites = new Map<number, PadSite[]>();
   for (const pad of pads) {
     if (!pad.net) continue;
@@ -488,26 +517,30 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
     const delta = ranking(a) - ranking(b);
     return Number.isNaN(delta) || delta === 0 ? span(first) - span(next) || a - b : delta;
   });
-  const attempt = (ordered: typeof nets) => {
+  const attempt = (ordered: typeof nets, taps: ReadonlySet<PadSite> = new Set()) => {
     const router = new Router(width, height, keepouts, pads);
-    for (const [net, sites] of ordered) router.connect(sites, net);
-    return router.result;
+    const planeStubs = new Set([...taps].filter(site => site.net === groundPlaneNet && router.tapGroundPlane(site)));
+    for (const [net, sites] of ordered) router.connect(sites.filter(site => !planeStubs.has(site)), net);
+    return { result: router.result, missedSites: router.missedSites };
   };
   let best = attempt(nets);
   let latest = best;
-  let inspectedOrder = '';
-  for (let retry = 0; retry < 2 && best.incomplete.length; retry++) {
-    const missed = new Set(latest.incomplete.map(item => item.net));
-    // Retain the requested priority block for sensitive nets. Rip up and
-    // rebuild the remainder with newly blocked nets first, then compare the
-    // actual number of incomplete branches before choosing which to emit.
-    const priority = (net: number) => priorityNets.includes(net) ? 0 : missed.has(net) ? 1 : 2;
-    const reordered = nets.slice().sort(([a], [b]) => priority(a) - priority(b));
-    const signature = reordered.map(([net]) => net).join(',');
-    if (signature === inspectedOrder || reordered.every(([net], index) => nets[index][0] === net)) break;
-    inspectedOrder = signature;
-    latest = attempt(reordered);
-    if (latest.incomplete.length < best.incomplete.length) best = latest;
+  const taps = new Set([...latest.missedSites].filter(site => !site.through && site.net === groundPlaneNet));
+  const inspectedOrders = new Set([nets.map(([net]) => net).join(',') + '/taps=']);
+  for (let retry = 0; retry < 2 && best.result.incomplete.length; retry++) {
+    const missed = new Set(latest.result.incomplete.map(item => item.net));
+    const priority = ([net, sites]: typeof nets[number]) => {
+      if (retry === 1 && missed.has(net) && sites.length <= 6) return 0;
+      if (priorityNets.includes(net)) return 1;
+      return missed.has(net) ? 2 : 3;
+    };
+    const reordered = nets.slice().sort((a, b) => priority(a) - priority(b));
+    const signature = reordered.map(([net]) => net).join(',') + '/taps=' + [...taps].map(site => pads.indexOf(site)).join(',');
+    if (inspectedOrders.has(signature)) continue;
+    inspectedOrders.add(signature);
+    latest = attempt(reordered, taps);
+    if (latest.result.incomplete.length < best.result.incomplete.length) best = latest;
+    for (const site of latest.missedSites) if (!site.through && site.net === groundPlaneNet) taps.add(site);
   }
-  return best;
+  return best.result;
 }
