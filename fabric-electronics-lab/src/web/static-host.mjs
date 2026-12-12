@@ -91,11 +91,12 @@ export function json(res, code, body) {
   res.end(encoded);
 }
 
-export async function makeStaticHost({ dist, editorDir, compressedDir, tlsDir, route, allowSocket = false }) {
+export async function makeStaticHost({ dist, editorDir, compressedDir, tlsDir, route, wasmRoot, allowSocket = false }) {
+  if (!/^\/wasm\/[a-f0-9]{64}$/.test(wasmRoot)) throw new Error('Expected content-addressed WASM bundle path');
   const assets = new Map();
   await mkdir(compressedDir, { recursive: false });
   await indexAssets(dist, '', compressedDir, assets);
-  await indexAssets(editorDir, '/wasm', compressedDir, assets);
+  await indexAssets(editorDir, wasmRoot, compressedDir, assets);
   const html = await readFile(assets.get('/index.html').raw.file, 'utf8');
   const headers = securityHeaders(html, allowSocket);
   const requests = [];

@@ -16,6 +16,7 @@ assert.equal(env.RUNNER_ENVIRONMENT, 'github-hosted');
 const interfaces = Object.entries(os.networkInterfaces()).flatMap(([name, list]) => (list ?? []).map(row => [name, row.address, row.internal]));
 assert(interfaces.length && interfaces.every(([name, , internal]) => internal && name === 'lo'), 'An outbound interface exists');
 const evidence = env.E2E4_EVIDENCE;
+const wasmAsset = env.E2_WASM_ASSET_ROOT + '/kicad_editor.wasm';
 const profile = env.E2_PROFILE_DIR;
 const fixtureDir = env.E2_TELEMETRY_FIXTURE;
 const cases = [
@@ -103,7 +104,8 @@ async function wireRequest(url, encoding, ca) {
 async function qualifyWire(host) {
   const ca = await readFile(path.join(env.E2_TLS_DIR, 'cert.pem'));
   await writeFile(path.join(evidence, 'asset-compression-manifest.json'), JSON.stringify(host.inventory, null, 2));
-  for (const url of ['/wasm/kicad_editor.wasm', '/wasm/kicad_editor.js', '/wasm/wx.js', '/wasm/wx-dom.js']) {
+  for (const name of ['kicad_editor.wasm', 'kicad_editor.js', 'wx.js', 'wx-dom.js']) {
+    const url = env.E2_WASM_ASSET_ROOT + '/' + name;
     const row = host.inventory[url];
     assert(row?.br && row?.gzip, 'Compression variants absent: ' + url);
     output.wire[url] = {};
@@ -148,14 +150,14 @@ async function sampleSingle(engine, fixture) {
     browser = await makeBrowser(engine);
     row.version = browser.browser.version();
     const [wasm, ready] = await Promise.all([
-      browser.page.waitForResponse(response => new URL(response.url()).pathname === '/wasm/kicad_editor.wasm', { timeout: 90000 }),
+      browser.page.waitForResponse(response => new URL(response.url()).pathname === wasmAsset, { timeout: 90000 }),
       openEditor(browser.page, fixture.file, fixture.uuid, '?collab=0'),
     ]);
     row.ready = ready;
     const headers = await wasm.allHeaders();
     row.browserWire = { encoding: headers['content-encoding'], bytes: Number(headers['content-length']), cache: headers['cache-control'] };
     assert.equal(row.browserWire.encoding, 'br');
-    assert.equal(row.browserWire.bytes, output.wire['/wasm/kicad_editor.wasm'].br.wireBytes);
+    assert.equal(row.browserWire.bytes, output.wire[wasmAsset].br.wireBytes);
     assert.match(row.browserWire.cache, /immutable/);
     const timing = await browser.page.evaluate(() =>
       [...performance.getEntriesByType('navigation'), ...performance.getEntriesByType('resource')]
@@ -181,6 +183,7 @@ async function sampleSingle(engine, fixture) {
       row.console = browser.errors.slice(-18);
       await browser.browser.close();
     }
+    if (row.status !== 'PASS' && row.console?.length) console.error('E2_EDITOR ' + JSON.stringify({ engine, tool: fixture.type, console: row.console }));
     row.durationMs = Date.now() - started;
   }
 }
@@ -317,7 +320,7 @@ let sync;
 try {
   host = await makeStaticHost({
     dist: path.join(env.SOURCE_DIR, 'web/standalone/dist'), editorDir: env.EDITOR_DIR,
-    compressedDir: path.join(profile, 'compressed'), tlsDir: env.E2_TLS_DIR, route, allowSocket: true,
+    compressedDir: path.join(profile, 'compressed'), tlsDir: env.E2_TLS_DIR, route, wasmRoot: env.E2_WASM_ASSET_ROOT, allowSocket: true,
   });
   output.headers = host.headers;
   sync = loopsync(host.server);
@@ -342,7 +345,7 @@ try {
   await writeFile(path.join(evidence, 'telemetry.json'), JSON.stringify(output, null, 2));
   const memory = output.singleBrowser.map(row => '- ' + row.engine + ' ' + row.tool + ': ' + row.peakRssKiB + ' KiB sampled peak RSS (' + row.status + ').');
   const follow = output.follow.map(row => '- ' + row.tool + ' follow: ' + row.status + ' (' + row.viewportChecks.length + ' targets).');
-  const wasm = output.wire['/wasm/kicad_editor.wasm'] ?? {};
+  const wasm = output.wire[wasmAsset] ?? {};
   const transfer = Object.entries(wasm).map(([encoding, value]) => '- WASM ' + encoding + ': ' + value.wireBytes + ' body bytes.');
   await writeFile(path.join(evidence, '01_telemetry_csp.md'), [
     '# Cached-editor telemetry and CSP', '', '**' + output.status + '**', '',
@@ -354,7 +357,7 @@ try {
   ].join('\n'));
   console.log('E2_TELEMETRY ' + JSON.stringify({
     status: output.status, failures: output.failures, memory: output.singleBrowser.map(({ engine, tool, status, peakRssKiB }) => ({ engine, tool, status, peakRssKiB })),
-    wire: output.wire['/wasm/kicad_editor.wasm'], follow: output.follow.map(({ tool, status }) => ({ tool, status })), external: output.outbound.length,
+    wire: output.wire[wasmAsset], follow: output.follow.map(({ tool, status }) => ({ tool, status })), external: output.outbound.length,
   }));
   if (output.status !== 'PASS') process.exitCode = 1;
 }

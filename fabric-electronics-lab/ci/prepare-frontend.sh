@@ -37,13 +37,15 @@ unset VITE_APP_URL VITE_PRODUCT_URL VITE_ERRORS_DSN VITE_PLAUSIBLE_SRC
 export VITE_API_BASE_URL="$origin" VITE_BACKEND=reference
 export VITE_GIT_SHA=ad61129194b6ab81250d13692797ca4657729373
 export VITE_PROJECT_SOURCE=remote VITE_DOC_SOURCE=api VITE_LIBS_SOURCE=remote VITE_MODELS_SOURCE=off
-export VITE_WASM_ROOT=/wasm VITE_YJS_PROVIDER=none
+asset_manifest_digest=$(sha256sum "$E2E4_EVIDENCE/corresponding-source/editor-artifacts.json" | cut -d' ' -f1)
+export VITE_WASM_ROOT="/wasm/$asset_manifest_digest" VITE_YJS_PROVIDER=none
+echo "E2_WASM_ASSET_ROOT=$VITE_WASM_ROOT" >> "$GITHUB_ENV"
 export VITE_REPO_URL="$origin/help/source" VITE_DOCS_URL="$origin/help" VITE_LANDING_URL="$origin/help/about"
 if [[ $E2E4_PROFILE == telemetry ]]; then
   export VITE_YJS_PROVIDER=hocuspocus VITE_YJS_ENDPOINT=wss://127.0.0.1:4173/e2-telemetry-sync
   export VITE_ALLOW_USER_OVERRIDE=1
 fi
-printf 'origin=%s\nwebsocket=%s\nprovider=%s\n' "$origin" "${VITE_YJS_ENDPOINT:-}" "$VITE_YJS_PROVIDER" > "$E2E4_EVIDENCE/frontend-config.txt"
+printf 'origin=%s\nwebsocket=%s\nprovider=%s\nwasm_root=%s\n' "$origin" "${VITE_YJS_ENDPOINT:-}" "$VITE_YJS_PROVIDER" "$VITE_WASM_ROOT" > "$E2E4_EVIDENCE/frontend-config.txt"
 {
   pnpm --dir "$SOURCE_DIR/web" install --frozen-lockfile
   pnpm --dir "$SOURCE_DIR/web" exec turbo run build --filter=@pcbjam/standalone --env-mode=loose

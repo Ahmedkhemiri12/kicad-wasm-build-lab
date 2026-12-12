@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$GITHUB_WORKSPACE/fabric-electronics-lab"
 case "$E2E4_PROFILE" in
   telemetry)
-    sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,SOURCE_DIR,EDITOR_DIR,E2E4_EVIDENCE,E2_PROFILE_DIR,E2_TLS_DIR,E2_TELEMETRY_FIXTURE \
+    sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,SOURCE_DIR,EDITOR_DIR,E2E4_EVIDENCE,E2_PROFILE_DIR,E2_TLS_DIR,E2_TELEMETRY_FIXTURE,E2_WASM_ASSET_ROOT \
       unshare --net -- bash -ec '
         ip link set lo up
         exec runuser -u "$1" -- xvfb-run -a "$2" tests/browser/telemetry.mjs

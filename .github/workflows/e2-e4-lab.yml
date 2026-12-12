@@ -6,7 +6,7 @@ on:
       profile:
         type: choice
         description: Qualification profile
-        options: [telemetry, E2, E3, E4, all]
+        options: [telemetry, E2, E3, E4, all, glue-audit]
         default: all
 
 permissions:
@@ -70,12 +70,18 @@ jobs:
           bash scripts/acquire-source.sh "$SOURCE_DIR" "$E2E4_EVIDENCE/source"
           python3 scripts/e05-verify-cache.py
 
+      - name: Preserve the exact cached JavaScript for the CSP audit
+        if: matrix.profile == 'glue-audit'
+        run: cp "$EDITOR_DIR/kicad_editor.js" "$E2E4_EVIDENCE/"
+
       - name: Select Node.js 22
+        if: matrix.profile != 'glue-audit'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
 
       - name: Install locked laboratory dependencies and private runner state
+        if: matrix.profile != 'glue-audit'
         run: bash fabric-electronics-lab/ci/prepare-runner.sh
 
       - name: Build the cached-editor standalone frontend
@@ -88,6 +94,7 @@ jobs:
         run: bash scripts/prepare-native-reference.sh "$E2E4_EVIDENCE/native-reference"
 
       - name: Execute the qualification profile
+        if: matrix.profile != 'glue-audit'
         timeout-minutes: 24
         env:
           NATIVE_KICAD_APP_RUN: ${{ steps.native.outputs.apprun }}
