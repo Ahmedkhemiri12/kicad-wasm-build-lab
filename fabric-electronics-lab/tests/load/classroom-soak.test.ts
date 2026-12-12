@@ -483,7 +483,7 @@ test('15 authenticated classroom clients converge after drive transfers and sock
     result.participants = clients.map(({ actor, authentications, framesReceived }) => ({
       name: actor.name, role: actor.role, authentications, framesReceived,
     }));
-    assert(result.participants.every(actor => actor.framesReceived > editsPerDriver));
+    assert(result.participants.every(actor => typeof actor.framesReceived === 'number' && actor.framesReceived > editsPerDriver));
     assert.equal(result.externalRequests, 0);
     assert.equal(result.broadcastChannelCalls, 0);
     result.status = 'pass';

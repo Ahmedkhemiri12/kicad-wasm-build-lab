@@ -56,7 +56,7 @@ if [[ $E2E4_PROFILE == telemetry ]]; then
   export VITE_YJS_PROVIDER=hocuspocus VITE_YJS_ENDPOINT=wss://127.0.0.1:4173/e2-telemetry-sync
   export VITE_ALLOW_USER_OVERRIDE=1
 elif [[ $E2E4_PROFILE == shell ]]; then
-  export VITE_ELECTRONICS_SHELL=1 VITE_YJS_PROVIDER=hocuspocus
+  export VITE_ELECTRONICS_SHELL=1 VITE_YJS_PROVIDER=hocuspocus VITE_DOC_SOURCE=ydoc
   export VITE_YJS_ENDPOINT=wss://127.0.0.1:4173/api/v1/classroom/ws VITE_YJS_TOKEN=electronics-cookie-session
 fi
 printf 'origin=%s\nwebsocket=%s\nprovider=%s\nwasm_root=%s\n' "$origin" "${VITE_YJS_ENDPOINT:-}" "$VITE_YJS_PROVIDER" "$VITE_WASM_ROOT" > "$E2E4_EVIDENCE/frontend-config.txt"

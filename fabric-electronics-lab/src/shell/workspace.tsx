@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowDownToLine, AudioLines, CircuitBoard, ClipboardList, Cpu, GitCompare, LayoutPanelRight,
+import { ArrowDownToLine, AudioLines, CircuitBoard, ClipboardList, Cpu, GitCompare, PanelRight,
   ListFilter, LogOut, MessageSquare, Radio, Save, ScanEye, ShieldCheck, X } from 'lucide-react';
 import './workspace.css';
 
@@ -285,7 +285,7 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
       {panes.map(({title, icon: Icon}) => <button key={title} aria-current={pane === title ? 'page' : undefined}
         onClick={() => select(title)}><Icon size={16}/>{title}</button>)}
       <button className="drawer-toggle" onClick={() => showDrawer(!drawer)} aria-pressed={drawer}>
-        <LayoutPanelRight size={17}/> Review
+        <PanelRight size={17}/> Review
       </button>
     </nav>
 
