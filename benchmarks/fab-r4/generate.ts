@@ -361,7 +361,8 @@ for (const hole of holes) {
 }
 console.log('Routing ' + placementSites.length + ' pad sites on ' + designNets.length + ' nets');
 const route = routeBoard(dimensions.width, dimensions.height, placementSites,
-  holes.map(hole => ({ ...hole, radius: hole.keepout / 2 + 0.18 })),
+  [...holes.map(hole => ({ ...hole, radius: hole.keepout / 2 + 0.18 })),
+    { x: 34, y: 52.4, radius: 0, halfWidth: 9.18, halfHeight: 2.58 }],
   ['USB_D_P', 'USB_D_N', 'BUCK_SW', 'BUCK_BOOT', 'BUCK_FB', 'VM24', 'V5', 'V3V3'].map(name => netCodes.get(name)!));
 const paths: List[] = [
   ...route.tracks.map((track, i): List => ['segment', point('start', track.a), point('end', track.b), ['width', round(track.width)],

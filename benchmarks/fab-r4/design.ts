@@ -54,7 +54,7 @@ export const placementPlan: Placement[] = [
     7: 'GND', 8: 'BUCK_SW', 9: 'GND',
   }),
   power('R1', 'r100k', [58, 18], two('VM24', 'BUCK_EN')),
-  power('R2', 'r20k', [58, 21], two('BUCK_EN', 'GND')),
+  power('R2', 'r10k', [58, 21], two('BUCK_EN', 'GND')),
   power('R3', 'r100k', [56, 27], two('BUCK_RT', 'GND')),
   power('C3', 'c100n', [65, 25], two('BUCK_BOOT', 'BUCK_SW')),
   power('D3', 'flyback', [69, 24], two('BUCK_SW', 'GND')),

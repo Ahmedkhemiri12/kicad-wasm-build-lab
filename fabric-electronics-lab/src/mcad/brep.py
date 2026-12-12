@@ -140,6 +140,7 @@ def read_assembly(filename, expected):
     if not XCAFDoc_ShapeTool.GetComponents_s(root, labels):
         raise ValueError("Signed KiCad STEP has no labelled assembly components")
     parts = {}
+    model_origins = {}
     for i in range(1, labels.Length() + 1):
         label = labels.Value(i)
         name = TDataStd_Name()
@@ -150,7 +151,9 @@ def read_assembly(filename, expected):
                 if shape.IsNull() or volume(shape) <= VOLUME_TOLERANCE_MM3:
                     raise ValueError("Component does not contain a solid: " + reference)
                 parts.setdefault(reference, []).append(shape)
-    return assembly, {reference: compound(shapes) for reference, shapes in parts.items()}
+                placement = XCAFDoc_ShapeTool.GetLocation_s(label)
+                model_origins.setdefault(reference, []).append(rounded(placement.Transformation().TranslationPart().Z()))
+    return assembly, {reference: compound(shapes) for reference, shapes in parts.items()}, model_origins
 
 
 def make_fixture(fixture):
@@ -188,7 +191,7 @@ def inspect(filename, input_path, output_path, fixture_path):
     payload = json.loads(input_path.read_text(encoding="utf-8"))
     fixture = payload["fixture"]
     references = sorted(payload["modelReferences"])
-    assembly, parts = read_assembly(filename, references)
+    assembly, parts, origins = read_assembly(filename, references)
     obstructions, fixture_solid, cutout, west, lid = make_fixture(fixture)
     fixture_path.parent.mkdir(exist_ok=True, parents=True)
     write_step(fixture_solid, fixture_path)
@@ -233,7 +236,8 @@ def inspect(filename, input_path, output_path, fixture_path):
         "assemblyVolumeMm3": rounded(volume(assembly)),
         "measuredReferences": sorted(parts.keys()),
         "absentReferences": sorted(set(references) - set(parts)),
-        "components": [{"reference": key, "boundsMm": bounds(part), "volumeMm3": rounded(volume(part))}
+        "components": [{"reference": key, "boundsMm": bounds(part), "volumeMm3": rounded(volume(part)),
+                        "modelOriginsZMm": sorted(set(origins[key]))}
                        for key, part in sorted(parts.items())],
         "enclosureIntersectionsMm3": collisions,
         "lidIntersectionMm3": interference(solids, lid),

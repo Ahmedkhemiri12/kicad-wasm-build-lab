@@ -51,14 +51,16 @@
       "supplier_sku": "565-2030-ND",
       "supplier_url": "https://www.digikey.com/en/products/detail/chemi-con/ELXZ630ELL101MH15D/756546",
       "symbol_ref": "Device:C_Polarized",
-      "footprint_ref": "Capacitor_THT:CP_Radial_D10.0mm_P5.00mm",
-      "step_model": "Capacitor_THT.3dshapes/CP_Radial_D10.0mm_P5.00mm.step",
+      "footprint_ref": "Capacitor_THT:CP_Radial_D8.0mm_P3.50mm",
+      "step_model": "Capacitor_THT.3dshapes/CP_Radial_D8.0mm_P3.50mm.step",
       "model_kind": "nominal_package",
       "specs": {
         "value": "100uF",
         "capacitance_nf": 100000,
         "voltage_v": 63,
-        "nominal_body_height_mm": 15
+        "nominal_body_height_mm": 15,
+        "diameter_mm": 8,
+        "lead_pitch_mm": 3.5
       },
       "course_kit_tag": "fab-r4-ctrl-v1",
       "hand_solderable": true,

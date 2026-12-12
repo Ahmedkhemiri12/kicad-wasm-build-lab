@@ -61,10 +61,14 @@ export function boardComponents(board: Buffer, boardPath: string, files: readonl
   const entries = many(tree, 'footprint').flatMap(node => {
     const raw = token(many(node, 'property').find(prop => prop[1] === 'Reference')?.[2]) ||
       token(many(node, 'fp_text').find(prop => prop[1] === 'reference')?.[2]);
-    if (one(node, 'attr').includes('dnp') || (standoffs.has(raw) && many(node, 'model').length === 0)) return [];
+    const attributes = one(node, 'attr');
+    const modelNodes = many(node, 'model');
+    const bareTestPad = /^TestPoint:TestPoint_Pad_/.test(token(node[1])) &&
+      attributes.includes('exclude_from_bom') && attributes.includes('exclude_from_pos_files');
+    if (attributes.includes('dnp') || (!modelNodes.length && (standoffs.has(raw) || bareTestPad))) return [];
     const reference = designator.parse(raw);
     const at = one(node, 'at');
-    const models = many(node, 'model').map(model => {
+    const models = modelNodes.map(model => {
       const source = token(model[1]);
       const relative = /^\$\{KIPRJMOD\}\/(models\/[A-Za-z0-9][A-Za-z0-9._ -]*\.step)$/i.exec(source)?.[1];
       const sha256 = relative ? byPath.get(posix.join(posix.dirname(boardPath), relative)) ?? null : null;
@@ -82,7 +86,8 @@ const brepSchema = z.object({
   kernel: z.literal('Open CASCADE 7.9.3'),
   assemblyBoundsMm: bbox, assemblyVolumeMm3: positive,
   measuredReferences: z.array(designator), absentReferences: z.array(designator),
-  components: z.array(z.object({ reference: designator, boundsMm: bbox, volumeMm3: positive }).strict()),
+  components: z.array(z.object({ reference: designator, boundsMm: bbox, volumeMm3: positive,
+    modelOriginsZMm: z.array(millimeters).min(1) }).strict()),
   enclosureIntersectionsMm3: z.array(nonnegative).length(9),
   lidIntersectionMm3: nonnegative,
   standoffBoreIntersectionsMm3: z.record(designator, nonnegative),
@@ -144,7 +149,8 @@ export function checkClearance(manifest: NativeManifest, fixture: Enclosure,
   const heights = kernel.components.map(component => ({
     reference: component.reference,
     modelHeightMm: close(component.boundsMm[5] - component.boundsMm[2]),
-    seatedHeightMm: close(Math.max(0, component.boundsMm[5] - manifest.boardThickness)),
+    seatedHeightMm: close(Math.max(0, component.boundsMm[5] - Math.min(...component.modelOriginsZMm))),
+    aboveNominalBoardMm: close(Math.max(0, component.boundsMm[5] - manifest.boardThickness)),
     topZMm: component.boundsMm[5],
     clearanceMm: close(fixture.lidZMm - component.boundsMm[5]),
   }));

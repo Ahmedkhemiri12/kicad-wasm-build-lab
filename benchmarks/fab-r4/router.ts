@@ -24,6 +24,8 @@ interface Block {
   x: number;
   y: number;
   radius: number;
+  halfWidth?: number;
+  halfHeight?: number;
 }
 interface RouteResult {
   tracks: Track[];
@@ -146,8 +148,10 @@ class Router {
     if (this.pads[index] && this.pads[index] !== net) return false;
     if (this.tracksGrid[index] && this.tracksGrid[index] !== net) return false;
     const px = x * grid, py = y * grid;
-    return !this.keepouts.some(area => Math.abs(px - area.x) < area.radius && Math.abs(py - area.y) < area.radius &&
-      Math.hypot(area.x - px, area.y - py) < area.radius);
+    return !this.keepouts.some(area => area.halfWidth && area.halfHeight
+      ? Math.abs(px - area.x) < area.halfWidth && Math.abs(py - area.y) < area.halfHeight
+      : Math.abs(px - area.x) < area.radius && Math.abs(py - area.y) < area.radius &&
+        Math.hypot(area.x - px, area.y - py) < area.radius);
   }
 
   private canDropVia(x: number, y: number, net: number) {

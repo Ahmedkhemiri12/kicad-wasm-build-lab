@@ -127,8 +127,10 @@ async function boardPerformance(harness: Harness, engine: Engine, driver: Driver
     const cold = await nativeEditorFrame(client, 'PCB', filename, uuid);
     const coldMs = performance.now() - started;
     const coldWasmTransfer = await wasmTransfer(cold);
+    const url = client.page.url();
+    await client.page.goto('about:blank');
     const warmStart = performance.now();
-    const response = await client.page.goto(client.page.url(), {waitUntil:'domcontentloaded'});
+    const response = await client.page.goto(url, {waitUntil:'domcontentloaded'});
     assert.equal(response?.status(), 200);
     const warm = await nativeEditorFrame(client, 'PCB', filename, uuid);
     const warmMs = performance.now() - warmStart;
@@ -161,10 +163,20 @@ async function makeSmallProject(service: ProjectService, driver: Driver) {
 
 async function blob(frame: Frame, uuid: string) {
   return frame.evaluate(async id => {
-    const mod = (window as Window & {Module:NativeModule}).Module;
+    const mod = (window as Window & {Module?:NativeModule}).Module!;
     const body = JSON.parse(await mod.kicadCollabSnapshotItems()) as {added:{sexpr:string}[]};
     return body.added.find(item => item.sexpr.includes(id))?.sexpr ?? '';
   },uuid);
+}
+
+async function observe<T>(read: () => Promise<T | undefined>, label: string) {
+  const end = performance.now() + 30_000;
+  do {
+    const value = await read();
+    if (value !== undefined) return value;
+    await delay(50);
+  } while (performance.now() < end);
+  throw new Error('Timed out waiting for ' + label);
 }
 
 function replaceProperty(expression: string, name: string, next: string, required: boolean) {
@@ -182,25 +194,23 @@ async function qualifyChange(author: Frame, peer: Frame, target: Target) {
   changed = replaceProperty(changed,'Supplier SKU','C17673',target.kind === 'symbol');
   const start = performance.now();
   const queued = await author.evaluate(async sexpr => JSON.parse(await
-    (window as Window & {Module:NativeModule}).Module.kicadPluginEditItems(JSON.stringify({
+    (window as Window & {Module?:NativeModule}).Module!.kicadPluginEditItems(JSON.stringify({
       label:'Review R51 limit input response',upsert:[{sexpr}],remove:[],
     }))), changed);
   assert(queued.ok && queued.operation > 0, JSON.stringify(queued));
-  const committed = await author.waitForFunction(async id => {
-    const result = JSON.parse(await (window as Window & {Module:NativeModule}).Module.kicadPluginEditStatus(id));
-    return result.status === 'queued' ? null : result;
-  },queued.operation,{timeout:30_000});
-  const result = await committed.jsonValue() as {status:string;changed:string[];added:string[];removed:string[]};
+  const result = await observe(async () => {
+    const edit = await author.evaluate(async id => JSON.parse(await
+      (window as Window & {Module?:NativeModule}).Module!.kicadPluginEditStatus(id)),queued.operation) as {
+      status:string;changed:string[];added:string[];removed:string[];
+    };
+    return edit.status === 'queued' ? undefined : edit;
+  },'the native edit commit');
   assert.equal(result.status,'applied',JSON.stringify(result));
   assert.deepEqual(result.changed,[target.uuid]);
   assert.deepEqual(result.added,[]);
   assert.deepEqual(result.removed,[]);
-  await peer.waitForFunction(async id => {
-    const result = JSON.parse(await (window as Window & {Module:NativeModule}).Module.kicadCollabSnapshotItems()) as {
-      added:{sexpr:string}[];
-    };
-    return result.added.some(item => item.sexpr.includes(id) && /\(\s*property\s+"Value"\s+"4\.7k"/.test(item.sexpr));
-  },target.uuid,{timeout:30_000});
+  await observe(async () => /\(\s*property\s+"Value"\s+"4\.7k"/.test(await blob(peer,target.uuid))
+    ? true : undefined,'R51 value on the remote native editor');
   return {tool:target.tool, item:target.uuid, ms:performance.now()-start, operation:result};
 }
 
