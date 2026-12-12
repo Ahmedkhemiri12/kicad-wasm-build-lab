@@ -85,6 +85,8 @@ export EM_CACHE="$EMSDK/upstream/emscripten/cache"
 set +u
 source "$EMSDK/emsdk_env.sh"
 set -u
+# SDK activation deliberately clears EM_CACHE; restore it afterwards.
+export EM_CACHE="$EMSDK/upstream/emscripten/cache"
 {
   emcc --version
   cmake --version

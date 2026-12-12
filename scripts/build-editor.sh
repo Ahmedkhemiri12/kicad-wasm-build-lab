@@ -31,6 +31,7 @@ export CCACHE_DISABLE=1
 set +u
 source "$EMSDK/emsdk_env.sh"
 set -u
+export EM_CACHE="$EMSDK/upstream/emscripten/cache"
 cd "$src"
 
 started=$(date -u +%FT%TZ)
