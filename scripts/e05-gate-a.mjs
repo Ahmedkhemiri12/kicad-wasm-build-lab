@@ -92,15 +92,15 @@ function outbound(origin, url) {
 }
 
 async function currentPosition(page, uuid) {
-  return page.evaluate((id) => {
-    const raw = window.Module.kicadCollabGetPos(id);
+  return page.evaluate(async (id) => {
+    const raw = await window.Module.kicadCollabGetPos(id);
     return raw ? raw.split(',').map(Number) : null;
   }, uuid);
 }
 
 async function currentRotation(page, uuid) {
-  return page.evaluate((id) => {
-    const { added } = JSON.parse(window.Module.kicadCollabSnapshotItems());
+  return page.evaluate(async (id) => {
+    const { added } = JSON.parse(await window.Module.kicadCollabSnapshotItems());
     const item = added.find((entry) => entry.id === id || entry.sexpr?.includes(id));
     const at = item?.sexpr.match(/\(lib_id\s+"[^"]+"\)\s*\(at\s+[-\d.]+\s+[-\d.]+\s+([-\d.]+)\)/);
     return at ? Number(at[1]) : null;
@@ -130,12 +130,29 @@ async function openStandalone(page, baseURL, fixture) {
   assert(response.ok(), 'Standalone document GET returned ' + response.status());
   assert.equal(new URL(page.url()).pathname, url.pathname, 'Unexpected standalone editor path');
   await page.locator('#canvas').waitFor({ state: 'visible', timeout });
-  await page.waitForFunction((label) => document.title.includes('gate-a') &&
-    document.title.includes(label), fixture.label, { timeout });
-  await page.locator('div.inset-0.z-30').first().waitFor({ state: 'detached', timeout });
-  await page.waitForFunction((uuid) => typeof window.Module?.kicadCollabGetPos === 'function' &&
-    Boolean(window.Module.kicadCollabGetPos(uuid)), fixture.uuid, { timeout });
-  return { bytes: await response.body(), revision: await response.headerValue('x-pcbjam-file-revision') };
+  const open = await page.waitForFunction(async (uuid) => {
+    const mod = window.Module;
+    if (!mod?.kicadOpenFileBusy || !mod.kicadCollabGetPos || document.querySelector('div.inset-0.z-30')) {
+      return false;
+    }
+
+    const dialogs = window.wxElementRegistry?.findAll({ visible: true }).filter(({ typeName }) =>
+      /Dialog/i.test(typeName) && !/Progress|^wxFileDialog$/i.test(typeName))
+      .map(({ typeName, label, name }) => ({ typeName, label, name })) ?? [];
+    if (dialogs.length) return { title: document.title, dialogs };
+    if (await mod.kicadOpenFileBusy()) return false;
+
+    const canvas = [...document.querySelectorAll('[id^="glcanvas-"]')].find((candidate) => {
+      const { width, height } = candidate.getBoundingClientRect();
+      return width > 0 && height > 0 && getComputedStyle(candidate).display !== 'none';
+    });
+    const position = canvas && await mod.kicadCollabGetPos(uuid);
+    return position ? { title: document.title, dialogs, canvas: canvas.id, position } : false;
+  }, fixture.uuid, { timeout });
+  const editor = await open.jsonValue();
+  assert.equal(editor.dialogs.length, 0,
+    'Native modal blocked opening the fixture: ' + JSON.stringify(editor));
+  return { bytes: await response.body(), revision: await response.headerValue('x-pcbjam-file-revision'), editor };
 }
 
 async function canvasPoint(page, world) {
@@ -154,7 +171,7 @@ async function canvasPoint(page, world) {
 }
 
 async function waitForSelection(page, uuid) {
-  await page.waitForFunction((id) => JSON.parse(window.Module.kicadCollabGetSelection()).includes(id),
+  await page.waitForFunction(async (id) => JSON.parse(await window.Module.kicadCollabGetSelection()).includes(id),
     uuid, { timeout: 15_000 });
 }
 
@@ -170,8 +187,8 @@ async function editThroughUi(page, fixture, original) {
     await page.keyboard.press('Control+a');
     await waitForSelection(page, fixture.uuid);
     await page.keyboard.press('r');
-    await page.waitForFunction((id) => {
-      const item = JSON.parse(window.Module.kicadCollabSnapshotItems()).added
+    await page.waitForFunction(async (id) => {
+      const item = JSON.parse(await window.Module.kicadCollabSnapshotItems()).added
         .find((entry) => entry.id === id || entry.sexpr?.includes(id));
       return Number(item?.sexpr.match(/\(lib_id\s+"[^"]+"\)\s*\(at\s+[-\d.]+\s+[-\d.]+\s+([-\d.]+)\)/)?.[1]) === 90;
     }, fixture.uuid);
@@ -194,8 +211,8 @@ async function editThroughUi(page, fixture, original) {
     await page.waitForTimeout(150);
   }
   await page.keyboard.press('Enter');
-  await page.waitForFunction(({ uuid, before }) => {
-    const [x, y] = window.Module.kicadCollabGetPos(uuid).split(',').map(Number);
+  await page.waitForFunction(async ({ uuid, before }) => {
+    const [x, y] = (await window.Module.kicadCollabGetPos(uuid)).split(',').map(Number);
     const dx = x - before[0];
     return dx > 0 && Math.abs(y - before[1]) <= dx;
   }, { uuid: fixture.uuid, before });
@@ -253,7 +270,7 @@ export async function gateA(ctx) {
         observe(writer.page, network, report.stage);
         const initial = await openStandalone(writer.page, ctx.baseURL, fixture);
         assert(/^\d+$/.test(initial.revision ?? ''), 'The loaded file must carry a CAS revision');
-        record.initial = { revision: initial.revision, sha256: sha256(initial.bytes),
+        record.initial = { revision: initial.revision, sha256: sha256(initial.bytes), editor: initial.editor,
           model: inspectNative(initial.bytes, fixture) };
         await writer.page.screenshot({ path: join(evidence, fixture.tool + '-before.png') });
         record.ui = await editThroughUi(writer.page, fixture, record.initial.model);
@@ -290,6 +307,7 @@ export async function gateA(ctx) {
         assert.deepEqual(reloaded.bytes, saved.bytes, 'Fresh browser must fetch the saved native file');
         record.freshBrowser = {
           revision: reloaded.revision,
+          editor: reloaded.editor,
           sha256: sha256(reloaded.bytes),
           model: fixture.tool === 'sch' ? await currentRotation(reader.page, fixture.uuid)
             : await currentPosition(reader.page, fixture.uuid),
