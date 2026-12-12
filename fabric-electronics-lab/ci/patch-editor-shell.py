@@ -57,3 +57,14 @@ source = source.replace(expose, expose + '''      if (import.meta.env.VITE_ELECT
       }
 ''')
 file.write_text(source, encoding="utf-8", newline="\n")
+
+# Classroom sessions use only the authenticated WebSocket. The upstream
+# memory-recovery tab census is the other default BroadcastChannel caller.
+census = Path(sys.argv[1]) / "web/standalone/src/recovery/tab-census.ts"
+source = census.read_text(encoding="utf-8")
+channel_factory = "const defaultFactory: ChannelFactory = (name) => {\n"
+if source.count(channel_factory) != 1:
+    raise RuntimeError("Unexpected pinned tab census factory")
+source = source.replace(channel_factory, channel_factory +
+    '  if (import.meta.env.VITE_ELECTRONICS_SHELL === "1") return null;\n')
+census.write_text(source, encoding="utf-8", newline="\n")

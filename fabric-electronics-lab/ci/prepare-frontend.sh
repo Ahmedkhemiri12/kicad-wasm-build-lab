@@ -32,7 +32,8 @@ git -C "$SOURCE_DIR" diff --check
 git -C "$SOURCE_DIR" diff -- web/standalone > "$E2E4_EVIDENCE/standalone-overlay.patch"
 if [[ $E2E4_PROFILE == shell ]]; then
   git -C "$SOURCE_DIR" rev-parse HEAD > "$E2E4_EVIDENCE/shell-editor-overlay-upstream.txt"
-  git -C "$SOURCE_DIR" diff -- web/standalone/src/components/WasmTool.tsx > "$E2E4_EVIDENCE/shell-editor-overlay.patch"
+  git -C "$SOURCE_DIR" diff -- web/standalone/src/components/WasmTool.tsx \
+    web/standalone/src/recovery/tab-census.ts > "$E2E4_EVIDENCE/shell-editor-overlay.patch"
   (cd "$E2E4_EVIDENCE" && sha256sum shell-editor-overlay.patch > shell-editor-overlay.sha256)
 fi
 
