@@ -1,0 +1,126 @@
+name: E0.5 standalone qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      gate:
+        description: Qualification profile
+        type: choice
+        options: [preflight]
+        default: preflight
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e05-standalone-${{ github.ref }}-${{ inputs.gate }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.event.repository.private == false
+    name: E0.5 ${{ matrix.gate }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ${{ fromJSON(inputs.gate == 'all' && '["A","B","C"]' || format('["{0}"]', inputs.gate)) }}
+    env:
+      GATE: ${{ matrix.gate }}
+      SOURCE_DIR: ${{ github.workspace }}/upstream
+      EDITOR_DIR: ${{ github.workspace }}/artifacts/editor
+      E05_EVIDENCE: ${{ github.workspace }}/e05-evidence
+      EDITOR_CACHE: editor-result-v1-48944745243-1-38ae0b1766bf73d5dd29196b9f26616b12dd6bf5
+      E05_ORIGIN: http://127.0.0.1:4173
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the public qualification harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Restore the previously qualified editor without compiling C++
+        id: editor
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            artifacts/editor
+            evidence
+          key: ${{ env.EDITOR_CACHE }}
+          fail-on-cache-miss: true
+
+      - name: Acquire the pinned public frontend and recursive dependencies
+        run: bash scripts/acquire-source.sh "$SOURCE_DIR" "$E05_EVIDENCE/source"
+
+      - name: Verify the cached bytes and export corresponding-source patch evidence
+        env:
+          EXACT_CACHE_HIT: ${{ steps.editor.outputs.cache-hit }}
+        run: python3 scripts/e05-verify-cache.py
+
+      - name: Select Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Build the pinned standalone app with loopback-only configuration
+        timeout-minutes: 15
+        run: bash scripts/e05-prepare.sh
+
+      - name: Prepare Playwright and signed native KiCad on the runner
+        if: matrix.gate != 'preflight'
+        timeout-minutes: 18
+        id: native
+        run: |
+          npm ci --no-audit --no-fund --prefix "$SOURCE_DIR/tests"
+          (cd "$SOURCE_DIR/tests" && npx --no-install playwright install --with-deps chromium firefox)
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri libglx-mesa0
+          if [[ $GATE == C ]]; then
+            npm install --no-audit --no-fund --save-exact @hocuspocus/server@4.1.1 ws@8.18.3 yjs@13.6.31
+            cp package-lock.json "$E05_EVIDENCE/network-server-package-lock.json"
+          fi
+          bash scripts/prepare-native-reference.sh "$E05_EVIDENCE/native-reference"
+
+      - name: Execute the qualification in a loopback-only network namespace
+        if: matrix.gate != 'preflight'
+        timeout-minutes: 23
+        env:
+          NATIVE_KICAD_APP_RUN: ${{ steps.native.outputs.apprun }}
+        run: |
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            test "$(ip -o link show | wc -l)" -eq 1
+            exec runuser -u "$1" -- xvfb-run -a env E05_ISOLATED=1 TMPDIR="$2" \
+              "$3" "$4" "$5" "$6" "$7" "$8" "$9"
+          ' bash "$(id -un)" "$RUNNER_TEMP" "$(command -v node)" "$GITHUB_WORKSPACE/scripts/e05-run.mjs" \
+            "$GATE" "$SOURCE_DIR" "$EDITOR_DIR" "$E05_EVIDENCE" "$NATIVE_KICAD_APP_RUN"
+
+      - name: Preserve bounded qualification evidence
+        if: always()
+        id: evidence
+        run: |
+          mkdir -p "$E05_EVIDENCE"
+          cache="e05-evidence-v1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GATE}"
+          size=$(du -sb "$E05_EVIDENCE" | cut -f1)
+          printf 'key=%s\nbytes=%s\n' "$cache" "$size" >> "$GITHUB_OUTPUT"
+          if (( size <= 100 * 1024 * 1024 )); then echo 'allowed=true' >> "$GITHUB_OUTPUT"; fi
+          {
+            echo "## E0.5 gate $GATE"
+            echo "Result cache key: $cache"
+            echo "Evidence size: $size bytes"
+            if [[ -s "$E05_EVIDENCE/qualification-result.json" ]]; then
+              echo '<pre>'
+              head -c 10000 "$E05_EVIDENCE/qualification-result.json"
+              echo '</pre>'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ -s "$E05_EVIDENCE/standalone-build.log" ]]; then tail -n 25 "$E05_EVIDENCE/standalone-build.log"; fi
+
+      - name: Save the qualification evidence cache
+        if: always() && steps.evidence.outputs.allowed == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: e05-evidence
+          key: ${{ steps.evidence.outputs.key }}

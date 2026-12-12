@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Build the pinned frontend only. The WASM binaries are verified by the preceding step.
+set -euo pipefail
+
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+: "${SOURCE_DIR:?}" "${E05_EVIDENCE:?}" "${E05_ORIGIN:?}" "${GATE:?}"
+mkdir -p "$E05_EVIDENCE"
+bootstrap="$RUNNER_TEMP/qualification-pnpm"
+npm install --prefix "$bootstrap" --no-audit --no-fund --save-exact pnpm@10.33.0
+pnpm="$bootstrap/node_modules/.bin/pnpm"
+test "$("$pnpm" --version)" = 10.33.0
+
+export VITE_API_BASE_URL="$E05_ORIGIN"
+export VITE_APP_URL="$E05_ORIGIN"
+export VITE_BACKEND=reference
+export VITE_PROJECT_SOURCE=remote VITE_DOC_SOURCE=api
+export VITE_LIBS_SOURCE=remote VITE_MODELS_SOURCE=off
+export VITE_WASM_ROOT=/wasm
+export VITE_YJS_PROVIDER=none
+if [[ $GATE == C ]]; then
+  export VITE_YJS_PROVIDER=hocuspocus
+  export VITE_YJS_ENDPOINT="ws://127.0.0.1:4173/e05-sync"
+  export VITE_ALLOW_USER_OVERRIDE=1
+fi
+
+run_with_log() {
+  set +e
+  "$@" 2>&1 | tee -a "$E05_EVIDENCE/standalone-build.log"
+  local result=("${PIPESTATUS[@]}")
+  set -e
+  (( result[0] == 0 && result[1] == 0 ))
+}
+
+python3 scripts/e05-source-audit.py "$SOURCE_DIR" "$E05_EVIDENCE"
+env | LC_ALL=C sort | grep '^VITE_' > "$E05_EVIDENCE/frontend-config.txt"
+run_with_log "$pnpm" --dir "$SOURCE_DIR/web" install --frozen-lockfile
+run_with_log "$pnpm" --dir "$SOURCE_DIR/web" exec turbo run build --filter=@pcbjam/standalone
+test -s "$SOURCE_DIR/web/standalone/dist/index.html"
+printf 'Standalone production build completed. The editor WASM was restored from cache.\n' | tee -a "$E05_EVIDENCE/standalone-build.log"
