@@ -9,6 +9,7 @@ import { copperLayers, dimensions, holes, placementPlan, sharedParts, sheets, sp
 import { routeBoard, type PadSite, type Point } from './router.js';
 import { createPinnedGitFetcher } from './asset-fallback.js';
 import { box, placeFootprints } from './placement.js';
+import { positionSilkReferences } from './silk.js';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'The benchmark is generated on GitHub Actions');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted', 'Use a GitHub-hosted runner');
@@ -450,6 +451,8 @@ const silk: List[] = [
     'gr_text', quote(String(label)), ['at', String(x), String(y), '0'], layer('F.SilkS'), ['uuid', uuid('silk/' + label)],
     ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]]),
 ];
+const silkConflicts = positionSilkReferences(footprints, silk, placementSites, dimensions.width, dimensions.height,
+  holes.map(hole => box(hole.x, hole.y, hole.drill / 2 + 0.1, hole.drill / 2 + 0.1)));
 const stackup = [
   '(setup (stackup',
   '(layer "F.SilkS" (type "Top Silk Screen")) (layer "F.Paste" (type "Top Solder Paste"))',
@@ -548,7 +551,7 @@ const metadata = {
   origin: { boardXY: [0, 0], basis: 'upper-left outline corner' },
   connectors: { usb: { reference: 'J1', edge: 'west', alongEdgeMm: 26, footprintOrigin: [6.1, 23.025], angleDegrees: 270 },
     input: { reference: 'J2', edge: 'north' }, outputs: ['J4', 'J5', 'J6', 'J7'], i2c: 'J8', limits: 'J9', stop: 'J10' },
-  spice, physicalPlacement, modelFiles: libraryFiles, projectLibraryFiles, librarySources: [...auth.assets.values()],
+  spice, physicalPlacement, silkConflicts, modelFiles: libraryFiles, projectLibraryFiles, librarySources: [...auth.assets.values()],
   components: placementPlan.filter(part => bindings.get(part.part)!.catalog).map(part => ({
     ref: part.ref, at: part.at, sheet: part.sheet, ...bindings.get(part.part)!.catalog, pins: part.pins,
   })),

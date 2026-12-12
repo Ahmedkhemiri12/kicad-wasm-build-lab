@@ -425,8 +425,13 @@ class Router {
   }
 
   connect(points: PadSite[], net: number) {
-    const connected = [points[0]];
-    const detached = points.slice(1);
+    // The first listed pin can be a dense package's buried pad. Start the
+    // tree from the usable pin with the most ways to enter either layer.
+    const seed = points.map((pad, index) => ({ index, anchors: this.endpoints(pad, 0, net).length +
+      (pad.through ? this.endpoints(pad, 1, net).length : 0) }))
+      .sort((a, b) => b.anchors - a.anchors || a.index - b.index)[0];
+    const connected = [points[seed.index]];
+    const detached = points.filter((_pad, index) => index !== seed.index);
     while (detached.length) {
       let closest = Number.POSITIVE_INFINITY;
       let targetIndex = 0;
@@ -483,7 +488,26 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
     const delta = ranking(a) - ranking(b);
     return Number.isNaN(delta) || delta === 0 ? span(first) - span(next) || a - b : delta;
   });
-  const router = new Router(width, height, keepouts, pads);
-  for (const [net, sites] of nets) router.connect(sites, net);
-  return router.result;
+  const attempt = (ordered: typeof nets) => {
+    const router = new Router(width, height, keepouts, pads);
+    for (const [net, sites] of ordered) router.connect(sites, net);
+    return router.result;
+  };
+  let best = attempt(nets);
+  let latest = best;
+  let inspectedOrder = '';
+  for (let retry = 0; retry < 2 && best.incomplete.length; retry++) {
+    const missed = new Set(latest.incomplete.map(item => item.net));
+    // Retain the requested priority block for sensitive nets. Rip up and
+    // rebuild the remainder with newly blocked nets first, then compare the
+    // actual number of incomplete branches before choosing which to emit.
+    const priority = (net: number) => priorityNets.includes(net) ? 0 : missed.has(net) ? 1 : 2;
+    const reordered = nets.slice().sort(([a], [b]) => priority(a) - priority(b));
+    const signature = reordered.map(([net]) => net).join(',');
+    if (signature === inspectedOrder || reordered.every(([net], index) => nets[index][0] === net)) break;
+    inspectedOrder = signature;
+    latest = attempt(reordered);
+    if (latest.incomplete.length < best.incomplete.length) best = latest;
+  }
+  return best;
 }
