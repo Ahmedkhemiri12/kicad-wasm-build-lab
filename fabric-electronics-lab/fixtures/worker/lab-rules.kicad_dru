@@ -1,0 +1,4 @@
+(version 1)
+(rule "E4 fixture track-width floor"
+  (condition "A.Type == 'Track'")
+  (constraint track_width (min 0.75mm)))

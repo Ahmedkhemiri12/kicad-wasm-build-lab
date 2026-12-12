@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+: "${SOURCE_DIR:?}" "${E2E4_EVIDENCE:?}" "${E2E4_PROFILE:?}"
+origin=https://127.0.0.1:4173
+
+python3 scripts/e05-source-audit.py "$SOURCE_DIR" "$E2E4_EVIDENCE"
+git -C "$SOURCE_DIR" apply --check --index "$PWD/patches/e05-standalone-stock-data.patch"
+git -C "$SOURCE_DIR" apply "$PWD/patches/e05-standalone-stock-data.patch"
+
+# Keep navigation and social metadata same-origin. connect-src does not cover top-level links.
+python3 - "$SOURCE_DIR" <<'PY'
+from pathlib import Path
+import sys
+standalone = Path(sys.argv[1]) / "web/standalone"
+replacements = [
+    ("index.html", "https://demo.pcbjam.com/og/og-demo.png", "/favicon.svg", 2),
+    ("src/lib/diagnostics/report-copy.ts", "https://discord.gg/ybhqJxjR3E", "/help/diagnostics", 1),
+]
+for file, old, new, count in replacements:
+    target = standalone / file
+    body = target.read_text()
+    if body.count(old) != count:
+        raise RuntimeError(f"Unexpected pinned standalone input: {file}")
+    target.write_text(body.replace(old, new))
+PY
+git -C "$SOURCE_DIR" diff --check
+git -C "$SOURCE_DIR" diff -- web/standalone > "$E2E4_EVIDENCE/standalone-overlay.patch"
+
+bootstrap="$RUNNER_TEMP/e2e4-pnpm"
+npm install --prefix "$bootstrap" --no-audit --no-fund --save-exact pnpm@10.33.0
+export PATH="$bootstrap/node_modules/.bin:$PATH" TURBO_TELEMETRY_DISABLED=1
+test "$(pnpm --version)" = 10.33.0
+
+unset VITE_APP_URL VITE_PRODUCT_URL VITE_ERRORS_DSN VITE_PLAUSIBLE_SRC
+export VITE_API_BASE_URL="$origin" VITE_BACKEND=reference
+export VITE_GIT_SHA=ad61129194b6ab81250d13692797ca4657729373
+export VITE_PROJECT_SOURCE=remote VITE_DOC_SOURCE=api VITE_LIBS_SOURCE=remote VITE_MODELS_SOURCE=off
+export VITE_WASM_ROOT=/wasm VITE_YJS_PROVIDER=none
+export VITE_REPO_URL="$origin/help/source" VITE_DOCS_URL="$origin/help" VITE_LANDING_URL="$origin/help/about"
+if [[ $E2E4_PROFILE == telemetry ]]; then
+  export VITE_YJS_PROVIDER=hocuspocus VITE_YJS_ENDPOINT=wss://127.0.0.1:4173/e2-telemetry-sync
+  export VITE_ALLOW_USER_OVERRIDE=1
+fi
+printf 'origin=%s\nwebsocket=%s\nprovider=%s\n' "$origin" "${VITE_YJS_ENDPOINT:-}" "$VITE_YJS_PROVIDER" > "$E2E4_EVIDENCE/frontend-config.txt"
+{
+  pnpm --dir "$SOURCE_DIR/web" install --frozen-lockfile
+  pnpm --dir "$SOURCE_DIR/web" exec turbo run build --filter=@pcbjam/standalone --env-mode=loose
+} 2>&1 | tee "$E2E4_EVIDENCE/standalone-build.log"
+test -s "$SOURCE_DIR/web/standalone/dist/index.html"
