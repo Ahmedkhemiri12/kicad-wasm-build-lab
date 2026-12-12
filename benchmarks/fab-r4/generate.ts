@@ -367,15 +367,19 @@ function zone(net: string, layerName: string, polygon: readonly Point[], key: st
 const placementSites: PadSite[] = [];
 let hasPadCount = 0;
 
-function boardField(key: string, value: string, x = 0, y = 0, visible = false): List {
+function boardField(owner: string, key: string, value: string, x = 0, y = 0, visible = false): List {
   return ['property', quote(key), quote(value), ['at', round(x), round(y), '0'], layer(visible ? 'F.SilkS' : 'F.Fab'),
-    ...(!visible ? [['hide', 'yes']] : []), ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]];
+    ...(!visible ? [['hide', 'yes']] : []), ['uuid', uuid(owner + '/property/' + key)],
+    ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]];
 }
 
+const footprintItemsWithUuid = new Set(['pad', 'zone', 'fp_line', 'fp_rect', 'fp_circle', 'fp_arc', 'fp_poly',
+  'fp_curve', 'fp_text', 'fp_text_box', 'fp_dimension']);
 function withUuid(node: List, key: string) {
   const updated = structuredClone(node);
   const tag = field(updated, 'uuid');
   if (tag) tag[1] = uuid(key);
+  else if (footprintItemsWithUuid.has(text(updated[0]))) updated.push(['uuid', uuid(key)]);
   for (const [index, child] of updated.entries()) {
     if (Array.isArray(child)) updated[index] = withUuid(child, key + '/' + index);
   }
@@ -440,11 +444,12 @@ function boardFootprint(item: Placement): List {
   return ['footprint', quote(binding.footprintRef), ['layer', quote('F.Cu')],
     ['at', round(x), round(y), String(angle)], ['uuid', uuid('footprint/' + item.ref)],
     ['path', quote(JSON.parse(sheetPath(item.sheet)) + '/' + JSON.parse(uuid('symbol/' + item.ref)))],
-    boardField('Reference', item.ref, refPos[0], refPos[1], true),
-    boardField('Value', binding.catalog?.specs.value ?? 'TestPoint'),
+    boardField(item.ref, 'Reference', item.ref, refPos[0], refPos[1], true),
+    boardField(item.ref, 'Value', binding.catalog?.specs.value ?? 'TestPoint'),
+    boardField(item.ref, 'Datasheet', ''), boardField(item.ref, 'Description', ''),
     ...(binding.catalog ? [
-      boardField('MPN', binding.catalog.mpn), boardField('Supplier', binding.catalog.supplier),
-      boardField('Supplier SKU', binding.catalog.supplier_sku),
+      boardField(item.ref, 'MPN', binding.catalog.mpn), boardField(item.ref, 'Supplier', binding.catalog.supplier),
+      boardField(item.ref, 'Supplier SKU', binding.catalog.supplier_sku),
     ] : []),
     ...children, ...models];
 }
@@ -462,14 +467,19 @@ for (const hole of holes) {
     !remove.has(text(node[0]))).map((child, index) => withUuid(child, hole.ref + '/' + index));
   footprints.push(['footprint', quote(pairOfMechanicalFootprints[1]), layer('F.Cu'),
     ['at', round(hole.x), round(hole.y)], ['uuid', uuid('hole/' + hole.ref)],
-    boardField('Reference', hole.ref, 0, -3.1, true), boardField('Value', 'M3 NPTH'), ...children]);
+    boardField(hole.ref, 'Reference', hole.ref, 0, -3.1, true), boardField(hole.ref, 'Value', 'M3 NPTH'),
+    boardField(hole.ref, 'Datasheet', ''), boardField(hole.ref, 'Description', ''), ...children]);
 }
 console.log('Routing ' + placementSites.length + ' pad sites on ' + designNets.length + ' nets');
 const route = routeBoard(dimensions.width, dimensions.height, placementSites,
   [...holes.map(hole => ({ ...hole, radius: hole.keepout / 2 + 0.18 })),
     { x: 34, y: 51.375, radius: 0, halfWidth: 24.18, halfHeight: 3.805 }],
   ['USB_D_P', 'USB_D_N', 'VM24', 'BUCK_EN', 'M1_PWM', 'BUCK_SW', 'BUCK_BOOT', 'BUCK_FB', 'V5', 'V3V3'].map(name => netCodes.get(name)!),
-  netCodes.get('GND')!);
+  netCodes.get('GND')!, [
+    { from: ['R1', '2'], to: ['R2', '1'], corners: [] },
+    { from: ['R2', '1'], to: ['U1', '3'], corners: [[58.1975, 27.635]] },
+    { from: ['R3', '1'], to: ['U1', '4'], corners: [[57.1875, 28.905]] },
+  ]);
 const paths: List[] = [
   ...route.tracks.map((track, i): List => ['segment', point('start', track.a), point('end', track.b), ['width', round(track.width)],
     layer(track.layer), ['net', quote(netName(track.net))], ['uuid', uuid('trace/' + i)]]),
@@ -496,12 +506,12 @@ const silk: List[] = [
   ['gr_text', quote('FAB-R4 R1'), ['at', '17', '52.8', '0'], layer('F.SilkS'), ['uuid', uuid('silk/design')],
     ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]],
   ...[['+24V', 69, 10.1], ['GND', 65, 10.1], ['M1', 12, 1.5], ['M2', 25.2, 1.5], ['M3', 38.4, 1.5], ['M4', 51.6, 1.5],
-    ['ESTOP NC', 54.9, 20.5], ['I2C', 74.5, 29.3]].map(([label, x, y]): List => [
+    ['STOP NC', 44, 26.75], ['I2C', 74.5, 29.3]].map(([label, x, y]): List => [
     'gr_text', quote(String(label)), ['at', String(x), String(y), '0'], layer('F.SilkS'), ['uuid', uuid('silk/' + label)],
     ['effects', ['font', ['size', '1.0', '1.0'], ['thickness', '0.15']]]]),
 ];
 const silkConflicts = positionSilkReferences(footprints, silk, placementSites, dimensions.width, dimensions.height,
-  holes.map(hole => box(hole.x, hole.y, hole.drill / 2 + 0.1, hole.drill / 2 + 0.1)), new Map<string, Point>([['R1', [57.6, 22.3]], ['U11', [51.25, 13.75]], ['R44', [58.75, 14.25]]]));
+  holes.map(hole => box(hole.x, hole.y, hole.drill / 2 + 0.1, hole.drill / 2 + 0.1)), new Map<string, Point>([['R1', [57.6, 22.3]], ['U11', [51.25, 13.75]], ['R44', [58.75, 14.25]], ['STOP NC', [44, 26.75]]]));
 const stackup = [
   '(setup (stackup',
   '(layer "F.SilkS" (type "Top Silk Screen")) (layer "F.Paste" (type "Top Solder Paste"))',
@@ -620,6 +630,7 @@ const metadata = {
     namedNets: designNets.length, routedSegments: route.tracks.length, routeVias: route.vias.length,
     routeLengthMm: Number(route.tracks.reduce((acc, track) => acc + Math.hypot(track.a[0] - track.b[0], track.a[1] - track.b[1]), 0).toFixed(3)),
     generatorUnrouted: route.incomplete.map(item => ({ net: netName(item.net), pin: item.pin })),
+    fixedConnections: route.fixedConnections,
   },
 };
 await writeFile(join(out, 'benchmark.json'), JSON.stringify(metadata, null, 2) + '\n');

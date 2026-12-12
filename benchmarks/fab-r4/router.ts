@@ -20,6 +20,11 @@ export interface Via {
   at: Point;
   net: number;
 }
+export interface FixedConnection {
+  from: readonly [ref: string, pin: string];
+  to: readonly [ref: string, pin: string];
+  corners: readonly Point[];
+}
 interface Block {
   x: number;
   y: number;
@@ -31,6 +36,7 @@ interface RouteResult {
   tracks: Track[];
   vias: Via[];
   incomplete: { net: number; pin: string }[];
+  fixedConnections: { from: string; to: string; accepted: boolean }[];
 }
 type Position = { cell: number; priority: number };
 const grid = 0.18;
@@ -144,9 +150,10 @@ class Router {
   private readonly previous: Int32Array;
   private readonly visited: Uint32Array;
   private readonly signalEscapes = new Map<PadSite, number>();
+  private readonly fixedGroups = new Map<PadSite, Set<PadSite>>();
   private generation = 0;
   readonly missedSites = new Set<PadSite>();
-  readonly result: RouteResult = { tracks: [], vias: [], incomplete: [] };
+  readonly result: RouteResult = { tracks: [], vias: [], incomplete: [], fixedConnections: [] };
 
   constructor(private readonly width: number, private readonly height: number, private readonly keepouts: readonly Block[],
     private readonly sites: readonly PadSite[]) {
@@ -363,6 +370,19 @@ class Router {
     });
   }
 
+  private trackAvailable(a: Point, b: Point, layer: number, net: number) {
+    const radius = trackWidth / 2;
+    if (!this.insideEdge(a, radius) || !this.insideEdge(b, radius) || !this.outsideKeepouts(a, b, radius))
+      return false;
+    const gap = routeClearance + radius;
+    if (this.sites.some(other => other.net !== net && (!layer || other.through) &&
+        insideEnvelope(a, b, other.x, other.y, other.halfWidth + gap, other.halfHeight + gap))) return false;
+    const trackLayer = layer ? 'B.Cu' : 'F.Cu';
+    return !this.result.tracks.some(track => track.net !== net && track.layer === trackLayer &&
+      segmentSpacing(a, b, track.a, track.b, trackSpacing)) &&
+      !this.result.vias.some(via => via.net !== net && pointSegment(via.at, a, b) < sq(viaTrackSpacing));
+  }
+
   private endpoints(pad: PadSite, layer: number, net: number) {
     if (layer && !pad.through) {
       const via = this.signalEscapes.get(pad);
@@ -370,22 +390,13 @@ class Router {
     }
     const origin = point(pad);
     const x0 = Math.round(origin[0] / grid), y0 = Math.round(origin[1] / grid);
-    const trackLayer = layer ? 'B.Cu' : 'F.Cu';
     const candidates: number[] = [];
     if (!this.insideEdge(origin, trackWidth / 2)) return candidates;
     for (const [dx, dy] of [[0, 0], ...deltas]) {
       const x = x0 + dx, y = y0 + dy;
       if (!this.gridPointInsideEdge(x, y)) continue;
       const at: Point = [x * grid, y * grid];
-      if (!this.outsideKeepouts(origin, at, trackWidth / 2)) continue;
-      const gap = routeClearance + trackWidth / 2;
-      if (this.sites.some(other => other.net !== net && (!layer || other.through) &&
-          insideEnvelope(origin, at, other.x, other.y, other.halfWidth + gap, other.halfHeight + gap))) continue;
-      if (this.result.tracks.some(track => track.net !== net && track.layer === trackLayer &&
-          segmentSpacing(origin, at, track.a, track.b, trackSpacing))) continue;
-      if (this.result.vias.some(via => via.net !== net &&
-          pointSegment(via.at, origin, at) < sq(viaTrackSpacing))) continue;
-      candidates.push(this.cell(x, y, layer));
+      if (this.trackAvailable(origin, at, layer, net)) candidates.push(this.cell(x, y, layer));
     }
     return candidates.sort((a, b) => pointSegment(origin, this.boardPoint(a), this.boardPoint(a)) -
       pointSegment(origin, this.boardPoint(b), this.boardPoint(b)));
@@ -402,13 +413,14 @@ class Router {
     }
   }
 
+  private addTrack(a: Point, b: Point, layer: number, net: number) {
+    if (a[0] === b[0] && a[1] === b[1]) return;
+    this.result.tracks.push({ a, b, layer: layer ? 'B.Cu' : 'F.Cu', net, width: trackWidth });
+    this.occupyTrack(a, b, layer, net);
+  }
+
   private record(path: number[], from: Point, to: Point, net: number) {
-    const addTrack = (a: Point, b: Point, layer: number) => {
-      if (a[0] === b[0] && a[1] === b[1]) return;
-      this.result.tracks.push({ a, b, layer: layer ? 'B.Cu' : 'F.Cu', net, width: trackWidth });
-      this.occupyTrack(a, b, layer, net);
-    };
-    addTrack(from, this.boardPoint(path[0]), this.back(path[0]));
+    this.addTrack(from, this.boardPoint(path[0]), this.back(path[0]), net);
     let start = path[0];
     let last = start;
     let direction: number | undefined;
@@ -417,7 +429,7 @@ class Router {
       const change = this.back(index) !== this.back(last);
       const vector = index - last;
       if (change || (direction !== undefined && vector !== direction)) {
-        addTrack(this.boardPoint(start), this.boardPoint(last), this.back(last));
+        this.addTrack(this.boardPoint(start), this.boardPoint(last), this.back(last), net);
         start = last;
       }
       if (change) {
@@ -429,8 +441,31 @@ class Router {
       }
       last = index;
     }
-    addTrack(this.boardPoint(start), this.boardPoint(last), this.back(last));
-    addTrack(this.boardPoint(last), to, this.back(last));
+    this.addTrack(this.boardPoint(start), this.boardPoint(last), this.back(last), net);
+    this.addTrack(this.boardPoint(last), to, this.back(last), net);
+  }
+
+  private groupOf(pad: PadSite) {
+    return this.fixedGroups.get(pad) ?? new Set([pad]);
+  }
+
+  addFixedConnection(connection: FixedConnection) {
+    const findPad = ([ref, pin]: FixedConnection['from']) => {
+      const matches = this.sites.filter(site => site.ref === ref && site.number === pin);
+      if (matches.length !== 1) throw new Error('Fixed trace requires a unique pad ' + ref + '.' + pin);
+      return matches[0];
+    };
+    const from = findPad(connection.from), to = findPad(connection.to);
+    if (!from.net || from.net !== to.net || from === to)
+      throw new Error('Fixed trace endpoints must be two separate pins on the same assigned net');
+    const path = [point(from), ...connection.corners, point(to)];
+    const segments = path.slice(1).map((end, i) => [path[i], end] as const);
+    const accepted = segments.every(([a, b]) => this.trackAvailable(a, b, 0, from.net));
+    this.result.fixedConnections.push({ from: connection.from.join('.'), to: connection.to.join('.'), accepted });
+    if (!accepted) return;
+    for (const [a, b] of segments) this.addTrack(a, b, 0, from.net);
+    const group = new Set([...this.groupOf(from), ...this.groupOf(to)]);
+    for (const pad of group) this.fixedGroups.set(pad, group);
   }
 
   private localViaEscape(pad: PadSite) {
@@ -467,15 +502,60 @@ class Router {
     return this.back(cell) && !pad.through ? this.boardPoint(cell) : point(pad);
   }
 
-  connect(points: PadSite[], net: number, alternates = 4) {
+  private connectPair(source: PadSite, target: PadSite, net: number) {
+    for (const [startLayer, endLayer] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
+      const starts = this.endpoints(source, startLayer, net);
+      const ends = this.endpoints(target, endLayer, net);
+      const excluded = new Set<number>();
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const candidate = this.path(starts, ends, net, excluded);
+        if (!candidate) break;
+        const conflict = this.conflictingVia(candidate);
+        if (conflict !== undefined) { excluded.add(conflict); continue; }
+        this.record(candidate, this.contact(source, candidate[0]), this.contact(target, candidate[candidate.length - 1]), net);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private recordMisses(pads: readonly PadSite[], net: number) {
+    for (const pad of pads) {
+      this.missedSites.add(pad);
+      this.result.incomplete.push({ net, pin: pad.ref + '.' + pad.number });
+    }
+  }
+
+  private connectNearestPairs(points: PadSite[], seed: PadSite, net: number) {
+    const groups = new Map(points.map(pad => [pad, this.groupOf(pad)] as const));
+    const pairs = points.flatMap((source, i) => points.slice(i + 1).map(target => ({ source, target,
+      distance: distance(source, target) })));
+    pairs.sort((a, b) => a.distance - b.distance);
+    for (const { source, target } of pairs) {
+      const first = groups.get(source)!;
+      const second = groups.get(target)!;
+      if (first === second || !this.connectPair(source, target, net)) continue;
+      const joined = new Set([...first, ...second]);
+      for (const pad of joined) groups.set(pad, joined);
+    }
+    const connected = groups.get(seed)!;
+    this.recordMisses(points.filter(pad => !connected.has(pad)), net);
+  }
+
+  connect(points: PadSite[], net: number, alternates = 4, nearestPairs = false) {
     if (points.length < 2) return;
     // The first listed pin can be a dense package's buried pad. Start the
     // tree from the usable pin with the most ways to enter either layer.
     const seed = points.map((pad, index) => ({ index, anchors: this.endpoints(pad, 0, net).length +
       this.endpoints(pad, 1, net).length }))
       .sort((a, b) => b.anchors - a.anchors || a.index - b.index)[0];
-    const connected = [points[seed.index]];
-    const detached = points.filter((_pad, index) => index !== seed.index);
+    if (nearestPairs && points.length <= 6) {
+      this.connectNearestPairs(points, points[seed.index], net);
+      return;
+    }
+    const initial = this.groupOf(points[seed.index]);
+    const connected = [...initial];
+    let detached = points.filter(pad => !initial.has(pad));
     while (detached.length) {
       let closest = Number.POSITIVE_INFINITY;
       let targetIndex = 0;
@@ -489,34 +569,18 @@ class Router {
         }
       }
       const [target] = detached.splice(targetIndex, 1);
-      const alternatives = [...connected].sort((a, b) => distance(a, target) - distance(b, target)).slice(0, alternates);
-      const succeeded = alternatives.some(source => {
-        for (const [startLayer, endLayer] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
-          const starts = this.endpoints(source, startLayer, net);
-          const ends = this.endpoints(target, endLayer, net);
-          const excluded = new Set<number>();
-          for (let attempt = 0; attempt < 4; attempt++) {
-            const candidate = this.path(starts, ends, net, excluded);
-            if (!candidate) break;
-            const conflict = this.conflictingVia(candidate);
-            if (conflict !== undefined) { excluded.add(conflict); continue; }
-            this.record(candidate, this.contact(source, candidate[0]), this.contact(target, candidate[candidate.length - 1]), net);
-            return true;
-          }
-        }
-        return false;
-      });
-      if (succeeded) connected.push(target);
-      else {
-        this.missedSites.add(target);
-        this.result.incomplete.push({ net, pin: target.ref + '.' + target.number });
-      }
+      const group = this.groupOf(target);
+      detached = detached.filter(pad => !group.has(pad));
+      const succeeded = [...group].some(pad => [...connected].sort((a, b) => distance(a, pad) - distance(b, pad))
+        .slice(0, alternates).some(source => this.connectPair(source, pad, net)));
+      if (succeeded) connected.push(...group);
+      else this.recordMisses([...group], net);
     }
   }
 }
 
 export function routeBoard(width: number, height: number, pads: readonly PadSite[], keepouts: readonly Block[],
-  priorityNets: readonly number[], groundPlaneNet?: number) {
+  priorityNets: readonly number[], groundPlaneNet?: number, fixedConnections: readonly FixedConnection[] = []) {
   const netSites = new Map<number, PadSite[]>();
   for (const pad of pads) {
     if (!pad.net) continue;
@@ -535,12 +599,13 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
     return Number.isNaN(delta) || delta === 0 ? span(first) - span(next) || a - b : delta;
   });
   const attempt = (ordered: typeof nets, taps: ReadonlySet<PadSite> = new Set(), retryNets: ReadonlySet<number> = new Set(),
-    signalEscapes: PadSite[] = []) => {
+    signalEscapes: PadSite[] = [], guided: readonly FixedConnection[] = []) => {
     const router = new Router(width, height, keepouts, pads);
+    for (const connection of guided) router.addFixedConnection(connection);
     const planeStubs = new Set([...taps].filter(site => site.net === groundPlaneNet && router.tapGroundPlane(site)));
     for (const site of signalEscapes) router.escapeSignal(site);
     for (const [net, sites] of ordered) router.connect(sites.filter(site => !planeStubs.has(site)), net,
-      retryNets.has(net) ? 8 : 4);
+      retryNets.has(net) ? 8 : 4, guided.length > 0 && retryNets.has(net));
     return { result: router.result, missedSites: router.missedSites };
   };
   let best = attempt(nets);
@@ -580,8 +645,14 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
     if (escapePads.length) {
       const priority = (net: number) => earliestNets.includes(net) ? 0 : missed.has(net) ? 1 : 2;
       const reordered = nets.slice().sort(([a], [b]) => priority(a) - priority(b));
-      const rescue = attempt(reordered, taps, missed, escapePads);
+      const rescue = attempt(reordered, taps, missed, escapePads, fixedConnections);
       if (rescue.result.incomplete.length < best.result.incomplete.length) best = rescue;
+    }
+    if (fixedConnections.length && best.result.incomplete.length) {
+      const priority = (net: number) => earliestNets.includes(net) ? 0 : missed.has(net) ? 1 : 2;
+      const reordered = nets.slice().sort(([a], [b]) => priority(a) - priority(b));
+      const guided = attempt(reordered, taps, missed, [], fixedConnections);
+      if (guided.result.incomplete.length < best.result.incomplete.length) best = guided;
     }
   }
   return best.result;
