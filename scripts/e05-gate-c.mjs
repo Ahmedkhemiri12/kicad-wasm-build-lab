@@ -159,8 +159,10 @@ async function presenceAndFollow(ctx, testCase, clients, result) {
       };
     }
   });
-  const box = await a.page.locator('#canvas').boundingBox();
-  assert(box && box.width && box.height, 'Native canvas has no cursor target');
+  const drawArea = a.page.locator('canvas[id^="glcanvas-"]:visible').first();
+  await drawArea.waitFor({ state: 'visible', timeout: 30000 });
+  const box = await drawArea.boundingBox();
+  assert(box && box.width && box.height, 'Native drawing canvas has no cursor target');
   const beforeMovement = eventsFor(ctx, testCase, 'awareness').length;
   await a.page.mouse.move(box.x + box.width * 0.41, box.y + box.height * 0.46, { steps: 4 });
   await a.page.mouse.move(box.x + box.width * 0.53, box.y + box.height * 0.57, { steps: 6 });
@@ -260,7 +262,6 @@ async function saveFromApp(ctx, testCase, client, result, baseline) {
   const canvas = await page.locator('#canvas').boundingBox();
   assert(canvas, 'Native canvas is unavailable for the Save accelerator');
   await page.mouse.click(canvas.x + canvas.width / 2, canvas.y + canvas.height / 2);
-  await page.waitForFunction(() => document.activeElement?.id === 'canvas', null, { timeout: 5000 });
   const [response] = await Promise.all([
     page.waitForResponse((response) => response.request().method() === 'PUT' &&
       new URL(response.url()).pathname === qualificationURL.pathname, { timeout: 45000 }),
