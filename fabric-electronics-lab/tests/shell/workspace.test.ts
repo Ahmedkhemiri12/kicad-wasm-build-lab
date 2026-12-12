@@ -144,20 +144,18 @@ async function importBrowser(browser: Browser, engine: string, name: string,
   await context.exposeBinding('__e4sCsp', (_from, directive: string, blocked: string) => {
     csp.push({ owner: name, directive, blocked });
   });
-  await context.addInitScript(expectedWss => {
-    const reporter = globalThis as typeof globalThis & {
-      __e4sBlocked(kind: string, url: string): Promise<void>;
-      __e4sCsp(directive: string, blocked: string): Promise<void>;
-    };
+  await context.addInitScript({ content: `(() => {
+    const expectedWss = ${JSON.stringify(socketUrl)};
+    const reporter = globalThis;
     Object.defineProperty(globalThis, 'BroadcastChannel', {
-      configurable: false, value: class { constructor(channel: string) {
+      configurable: false, value: class { constructor(channel) {
         void reporter.__e4sBlocked('BroadcastChannel', channel);
         throw new Error('BroadcastChannel disabled in classroom qualification');
       } },
     });
     const Socket = globalThis.WebSocket;
     globalThis.WebSocket = class extends Socket {
-      constructor(url: string | URL, protocols?: string | string[]) {
+      constructor(url, protocols) {
         const destination = new URL(url, location.href);
         if (destination.href !== expectedWss) {
           void reporter.__e4sBlocked('WebSocket', destination.href);
@@ -169,7 +167,7 @@ async function importBrowser(browser: Browser, engine: string, name: string,
     window.addEventListener('securitypolicyviolation', event => {
       void reporter.__e4sCsp(event.effectiveDirective, event.blockedURI);
     });
-  }, socketUrl);
+  })();` });
   await context.route('**/*', async route => {
     const destination = new URL(route.request().url());
     if (destination.origin === origin) return route.continue();
@@ -184,7 +182,7 @@ async function importBrowser(browser: Browser, engine: string, name: string,
   const page = await context.newPage();
   const client: Client = { name, context, page, engine, version: browser.version(), sockets: [], requestFailures: [],
     pageErrors: [], responseCodes: [], console: [] };
-  page.on('pageerror', error => client.pageErrors.push(error.message.slice(0, 1000)));
+  page.on('pageerror', error => client.pageErrors.push((error.stack ?? error.message).slice(0, 1500)));
   page.on('console', message => {
     if (client.console.length >= 100 || !['warning', 'error'].includes(message.type())) return;
     client.console.push({ type: message.type(), message: message.text().slice(0, 1000) });
