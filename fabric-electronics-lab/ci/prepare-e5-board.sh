@@ -4,6 +4,9 @@ set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 : "${E5_E6_EVIDENCE:?}" "${NATIVE_KICAD_APP_RUN:?}"
 export E5_BENCHMARK_DIR="$RUNNER_TEMP/fab-r4-ready"
+if [[ ${E5_ASSET_TRANSPORT:-raw} == git ]]; then
+  export E5_KICAD_GIT_CACHE="$RUNNER_TEMP/fab-r4-library-source"
+fi
 export NATIVE_KICAD_BIN_SHA256
 NATIVE_KICAD_BIN_SHA256=$(sha256sum "$(dirname "$NATIVE_KICAD_APP_RUN")/usr/bin/kicad-cli" | cut -d' ' -f1)
 

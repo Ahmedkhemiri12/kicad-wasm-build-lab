@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
-import { FileObjectStore, migrate, ProjectService, withProjectLock } from '../../src/control/index.js';
+import { FileObjectStore, migrate, ProjectService, requireProject, withProjectLock } from '../../src/control/index.js';
 import type { FileInput, Principal, Snapshot } from '../../src/control/index.js';
 import { enclosureSchema } from '../../src/mcad/clearance.js';
 import { MechanicalReview, migrateMechanicalReview } from '../../src/mcad/review.js';
@@ -21,8 +21,9 @@ const {
 } = process.env;
 assert(DATABASE_URL && E5_BENCHMARK_DIR && E5_E6_EVIDENCE && E6_OCP_VENV &&
   NATIVE_KICAD_APP_RUN && NATIVE_KICAD_BIN_SHA256);
-const expectedProjectName = 'fab-r4';
-const boardPath = expectedProjectName + '.kicad_pcb';
+const projectName = 'fab-r4-ctrl-v1';
+const boardPath = 'fab-r4.kicad_pcb';
+const schematicPath = 'fab-r4.kicad_sch';
 const negativeModel = 'models/e6-unavailable-test-capacitor.step';
 const tallModel = 'models/e6-controlled-15mm-capacitor.step';
 const tallCapacitor = {
@@ -86,7 +87,7 @@ async function readBenchmark() {
     const full = join(parent, entry.name);
     return full.slice(resolve(E5_BENCHMARK_DIR!).length + 1).replaceAll('\\', '/');
   }).filter(path => /\.kicad_(pcb|sch|pro|dru|mod|sym|wks)$/i.test(path) || /^models\/.+\.step$/i.test(path));
-  assert(eligible.includes(boardPath) && eligible.includes(expectedProjectName + '.kicad_sch'));
+  assert(eligible.includes(boardPath) && eligible.includes(schematicPath));
   assert(eligible.some(file => file.startsWith('models/')), 'Actual fab-r4 model assets are required');
   return Promise.all(eligible.sort().map(async path => ({ path, bytes: await readFile(join(E5_BENCHMARK_DIR!, path)) })));
 }
@@ -107,7 +108,9 @@ try {
   const projects = new ProjectService(pool, store, snapshotToolchain);
   const reviewer: Principal = { userId: 'fab-r4-mechanical-reviewer', tenantId: 'fab-r4-ci', jti: randomUUID(),
     issuer: 'fab-r4-ci', expiresAt: Math.floor(Date.now() / 1000) + 3600 };
-  const project = await projects.createProject(reviewer, expectedProjectName, 'private');
+  const project = await projects.createProject(reviewer, projectName, 'private', 'pending_ee_review');
+  assert.equal(project.design_review_status, 'pending_ee_review');
+  outcome.evidence.project = { id: project.id, name: project.name, design_review_status: project.design_review_status };
   const worker = await VerificationWorker.create({ db: pool, store,
     getSnapshot: id => projects.getSnapshot(project.id, id),
     appRun: NATIVE_KICAD_APP_RUN, appBinarySha256: NATIVE_KICAD_BIN_SHA256 });
@@ -238,6 +241,8 @@ try {
   outcome.evidence.missingModel = diagnostic;
 
   const history = await review.history(reviewer, project.id);
+  const { project: persistedProject } = await requireProject(pool, reviewer, project.id);
+  assert.equal(persistedProject.design_review_status, 'pending_ee_review');
   assert.deepEqual(history.entries.map(event => event.kind),
     ['accepted', 'rejected', 'accepted', 'rejected'].flatMap(decision => ['proposed', 'diffed', 'checked', decision]));
   assert.equal(history.accepted?.eventSha256, accepted3.eventSha256);
@@ -265,6 +270,7 @@ try {
       'Rev 2 shifted J1 +2.0 mm and inserted an independently authored 8 × 15 mm nominal body for the Chemi-Con ELXZ630ELL101MH15D inside a 12.0 mm lid. Both physical clashes were detected and the snapshot was rejected. [Manufacturer dimensions](' + tallCapacitor.source + ')',
       'Rev 3 restored alignment with a capacitor at or below 10.0 mm and was explicitly accepted. Rev 1 and the rejected Rev 2 remained intact with a hash-chained audit.',
       'The missing C1 model was rejected with the exact reference and source path in diagnostics.missing_3d_models.',
+      'The project recorded pending_ee_review after mechanical acceptance.',
       'The configured clearance gauge measures 8.4 × 2.6 mm and bounds the nominal USB-C mating shell with clearance. [USB-IF plug interface dimensions](https://www.usb.org/sites/default/files/USB%20Type-C%20Spec%20R2.0%20-%20August%202019_0.pdf#page=58)',
     ] : [outcome.error ?? 'Unknown error']), '',
   ].join('\n'));

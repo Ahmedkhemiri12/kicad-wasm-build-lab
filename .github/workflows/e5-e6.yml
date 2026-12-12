@@ -8,12 +8,17 @@ on:
         description: Qualification profile
         options: [shell-fixes, board, benchmark, mechanical, kernel, all]
         default: all
+      asset_transport:
+        type: choice
+        description: KiCad library acquisition transport
+        options: [raw, git]
+        default: raw
 
 permissions:
   contents: read
 
 concurrency:
-  group: e5-e6-${{ github.ref }}-${{ inputs.profile }}
+  group: e5-e6-${{ github.ref }}-${{ inputs.profile }}-${{ inputs.asset_transport }}
   cancel-in-progress: false
 
 jobs:
@@ -113,6 +118,7 @@ jobs:
         if: matrix.profile == 'board' || matrix.profile == 'benchmark' || matrix.profile == 'mechanical'
         env:
           E5_BENCHMARK_CACHE_HIT: ${{ steps.benchmark_data.outputs.cache-hit }}
+          E5_ASSET_TRANSPORT: ${{ inputs.asset_transport }}
           NATIVE_KICAD_APP_RUN: ${{ steps.native.outputs.apprun }}
         run: bash fabric-electronics-lab/ci/prepare-e5-board.sh
 

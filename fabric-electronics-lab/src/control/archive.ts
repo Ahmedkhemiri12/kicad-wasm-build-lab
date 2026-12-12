@@ -14,14 +14,15 @@ const reserved = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 export type FileInput = { path: string; bytes: Buffer };
 export const trustedStepModelPath = /^models\/[A-Za-z0-9][A-Za-z0-9._-]{0,112}\.step$/;
 
-export function validatePath(path: unknown, directory = false): string {
+export function validatePath(path: unknown, directory = false, trustedStep = false): string {
   if (typeof path !== 'string' || !path || path.length > 200) throw new HttpError(400, 'invalid_archive_path');
   const segments = path.split('/');
   if (segments.length > 16 || segments.some(segment =>
     !/^[A-Za-z0-9][A-Za-z0-9._ -]{0,119}$/.test(segment) || /[ .]$/.test(segment) || reserved.test(segment))) {
     throw new HttpError(400, 'invalid_archive_path');
   }
-  if (!directory && !extension.test(path)) throw new HttpError(400, 'disallowed_archive_extension');
+  if (!directory && !extension.test(path) && !(trustedStep && trustedStepModelPath.test(path)))
+    throw new HttpError(400, 'disallowed_archive_extension');
   return path;
 }
 
@@ -31,7 +32,7 @@ export function validateFiles(input: readonly FileInput[], trustedModelPaths?: R
   const paths = new Set<string>();
   let total = 0;
   for (const file of input) {
-    const path = validatePath(file.path, trustedStepModelPath.test(file.path) && trustedModelPaths?.has(file.path));
+    const path = validatePath(file.path, false, trustedModelPaths?.has(file.path));
     const folded = path.toLowerCase();
     if (paths.has(folded)) throw new HttpError(400, 'duplicate_archive_path');
     paths.add(folded);

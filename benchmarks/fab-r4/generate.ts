@@ -7,6 +7,7 @@ import { PinnedLibraries } from '../../fabric-electronics-lab/tests/catalog/nati
 import { copperLayers, dimensions, holes, placementPlan, sharedParts, sheets, spice,
   type Placement, type SheetName } from './design.js';
 import { routeBoard, type PadSite, type Point } from './router.js';
+import { createPinnedGitFetcher } from './asset-fallback.js';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'The benchmark is generated on GitHub Actions');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted', 'Use a GitHub-hosted runner');
@@ -39,7 +40,7 @@ const kit = JSON.parse(await readFile(new URL('../../fabric-electronics-lab/src/
 let queuedFetch: Promise<unknown> = Promise.resolve();
 let nextRequestAt = 0;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-const fetchPinned: typeof fetch = (resource, options) => {
+const fetchRawPinned: typeof fetch = (resource, options) => {
   const request = queuedFetch.then(async () => {
     for (let attempt = 0; ; attempt++) {
       const remaining = nextRequestAt - Date.now();
@@ -66,13 +67,35 @@ const fetchPinned: typeof fetch = (resource, options) => {
   queuedFetch = request.catch(() => undefined);
   return request;
 };
-const auth = new PinnedLibraries(fetchPinned);
 const libraryFiles: Record<string, Asset> = {};
 const byId = new Map(starterKit.parts.map(part => [part.id, part]));
 const wantedParts = new Map<string, CatalogPart>([
   ...kit.parts.map(part => [part.key, part] as const),
   ...Object.entries(sharedParts).map(([key, id]) => [key, byId.get(id)!] as const),
 ]);
+const gitCache = process.env.E5_KICAD_GIT_CACHE;
+const placementKeys = new Set(placementPlan.map(item => item.part));
+const selectedParts = [...wantedParts.entries()].filter(([key]) => placementKeys.has(key)).map(([, part]) => part);
+const referencePath = (reference: string, directoryExtension: string, fileExtension: string) => {
+  const [library, identity] = reference.split(':');
+  assert(library && identity, 'Invalid catalog library reference ' + reference);
+  return library + directoryExtension + '/' + identity + fileExtension;
+};
+const fetchPinned = gitCache ? await createPinnedGitFetcher(gitCache, {
+  'kicad-symbols': { commit: starterKit.library_commits.symbols, paths: [
+    ...selectedParts.filter(part => !part.symbol_ref.startsWith('FabR4_Devices:'))
+      .map(part => referencePath(part.symbol_ref, '.kicad_symdir', '.kicad_sym')),
+    'power.kicad_symdir/PWR_FLAG.kicad_sym',
+    'Connector.kicad_symdir/TestPoint.kicad_sym',
+    'Regulator_Linear.kicad_symdir/AP1117-15.kicad_sym',
+    'Power_Protection.kicad_symdir/USBLC6-2P6.kicad_sym',
+    'Amplifier_Current.kicad_symdir/INA180A1.kicad_sym',
+  ] },
+  'kicad-footprints': { commit: starterKit.library_commits.footprints,
+    paths: selectedParts.map(part => referencePath(part.footprint_ref, '.pretty', '.kicad_mod')) },
+  'kicad-packages3D': { commit: starterKit.library_commits.models, paths: selectedParts.map(part => part.step_model) },
+}) : fetchRawPinned;
+const auth = new PinnedLibraries(fetchPinned);
 const quote = (item: string) => JSON.stringify(item);
 const text = (value: Node | undefined) => {
   assert.equal(typeof value, 'string', 'Expected native CAD scalar');
@@ -476,6 +499,7 @@ const review = {
 await writeFile(join(out, 'design-review.json'), JSON.stringify(review, null, 2) + '\n');
 const metadata = {
   project: benchId, revision: 1, toolchain: 'KiCad ' + version,
+  sourceTransport: gitCache ? 'pinned-sparse-git' : 'pinned-gitlab-raw',
   design_review_status: 'pending_ee_review', ruleset: 'jlcpcb_4layer_v1',
   rulesetSource: 'https://jlcpcb.com/capabilities/Capabilities?type=1',
   layers: copperLayers, dimensionsMm: dimensions, holes,

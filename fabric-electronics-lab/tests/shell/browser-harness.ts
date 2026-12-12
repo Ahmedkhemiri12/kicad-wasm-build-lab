@@ -98,7 +98,9 @@ export async function importBrowser(browser: Browser, engine: string, name: stri
     // The browser is launched with a deny proxy when HTTP routing is disabled.
     // Using Playwright HTTP routes disables the browser's HTTP cache.
     context.on('request', request => {
-      if (new URL(request.url()).origin !== origin) report('HTTP', request.url());
+      const destination = new URL(request.url());
+      if (destination.origin !== origin && destination.href !== 'about:blank' && destination.protocol !== 'data:')
+        report('HTTP', destination.href);
     });
   } else await context.route('**/*', async route => {
     const destination = new URL(route.request().url());

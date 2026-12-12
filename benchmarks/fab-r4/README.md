@@ -13,6 +13,8 @@ J1's library PCB-edge datum lies on the west edge at Y = 26 mm. The outline orig
 
 `benchmark.json` records supplier links, the package and symbol mapping, KiCad source and model digests, the actual route segments, and any generator-unrouted sites. `design-review.json` records the review status. The native verification workflow fills the pours with signed KiCad 10.0.7 and reports actual ERC and DRC findings.
 
+The hosted generator can use the same pinned GitLab library objects through a bounded sparse checkout when `E5_KICAD_GIT_CACHE` is set to an isolated runner directory. The generation receipt identifies the source transport and content hashes.
+
 The bench SPICE checks use the native netlist endpoints for R51/C21 and R8/R9. The first is a driven 10 kΩ / 100 nF RC path. The second scales 24 V to 4.0 V at TP1 and ends at a test pad.
 
 The review must assess buck compensation and transient response, regulator thermal performance, motor current limits, antenna and USB layout, switching waveforms, and the suitability of the stop circuit for any intended machine. The candidate 15 mm bulk capacitor is a mechanical comparison part, and electrical review must account for its different capacitance.
