@@ -1,0 +1,11 @@
+diff --git a/web/standalone/src/wasm/boot.ts b/web/standalone/src/wasm/boot.ts
+--- a/web/standalone/src/wasm/boot.ts
++++ b/web/standalone/src/wasm/boot.ts
+@@ -802,6 +802,7 @@
+     // (pthreads build environ from their own worker's ENV, so this ENV may
+     // never reach them).
+     ENV: {
++      KICAD_STOCK_DATA_HOME: RESOURCE_PATH.replace(/\/resources$/, ""),
+       ...(traceMask ? { KICAD_TRACE: traceMask } : {}),
+       ...(currentTheme() === "dark" ? { PCBJAM_DARK_CHROME: "1" } : {}),
+     },

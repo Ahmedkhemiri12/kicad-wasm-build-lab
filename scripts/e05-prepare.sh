@@ -35,6 +35,13 @@ run_with_log() {
 }
 
 python3 scripts/e05-source-audit.py "$SOURCE_DIR" "$E05_EVIDENCE"
+# The cached runner build embeds its checkout prefix. Use KiCad's runtime
+# data-directory override to match the standalone's existing MEMFS icon path.
+runtime_patch="$PWD/patches/e05-standalone-stock-data.patch"
+git -C "$SOURCE_DIR" apply --check --index "$runtime_patch"
+git -C "$SOURCE_DIR" apply "$runtime_patch"
+cp "$runtime_patch" "$E05_EVIDENCE/corresponding-source/"
+sha256sum patches/e05-standalone-stock-data.patch | tee "$E05_EVIDENCE/corresponding-source/standalone-stock-data.sha256"
 env | LC_ALL=C sort | grep -E '^VITE_(API_BASE_URL|GIT_SHA|BACKEND|PROJECT_SOURCE|DOC_SOURCE|LIBS_SOURCE|MODELS_SOURCE|WASM_ROOT|YJS_PROVIDER|YJS_ENDPOINT|ALLOW_USER_OVERRIDE)=' > "$E05_EVIDENCE/frontend-config.txt"
 run_with_log "$pnpm" --dir "$SOURCE_DIR/web" install --frozen-lockfile
 run_with_log "$pnpm" --dir "$SOURCE_DIR/web" exec turbo run build --filter=@pcbjam/standalone --env-mode=loose

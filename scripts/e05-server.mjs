@@ -67,7 +67,7 @@ export async function startQualificationServer({ checkout, lab, artifacts, direc
   artifacts = path.resolve(artifacts);
   const slug = 'gate-' + gate.toLowerCase();
   const project = {
-    id: fixtureId(slug), scope: 'default', slug, name: 'Qualification ' + gate,
+    id: fixtureId(slug), scopeId: fixtureId('default'), scope: 'default', slug, name: 'Qualification ' + gate,
     createdAt: CREATED, updatedAt: CREATED,
   };
   const root = path.join(directory, 'project-state');
