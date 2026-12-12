@@ -60,11 +60,11 @@ export async function nativeEditorFrame(client: Client, tool: string, filename: 
   return frame;
 }
 
-export async function importBrowser(browser: Browser, engine: string, name: string,
+export async function importBrowser(browser: Browser | BrowserContext, engine: string, name: string,
   denied: { owner: string; kind: string; url: string }[], csp: { owner: string; directive: string; blocked: string }[],
   { preserveHttpCache = false } = {}): Promise<Client> {
-  const context = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: 'block', acceptDownloads: true,
-    viewport: { width: 1440, height: 980 } });
+  const context = 'newContext' in browser ? await browser.newContext({ ignoreHTTPSErrors: true,
+    serviceWorkers: 'block', acceptDownloads: true, viewport: { width: 1440, height: 980 } }) : browser;
   const report = (kind: string, url: string) => denied.push({ owner: name, kind, url });
   await context.exposeBinding('__e4sBlocked', (_from, kind: string, url: string) => { report(kind, url); });
   await context.exposeBinding('__e4sCsp', (_from, directive: string, blocked: string) => {
@@ -114,7 +114,9 @@ export async function importBrowser(browser: Browser, engine: string, name: stri
     route.close();
   });
   const page = await context.newPage();
-  const client: Client = { name, context, page, engine, version: browser.version(), sockets: [], requestFailures: [],
+  const version = context.browser()?.version() ?? await page.evaluate(() =>
+    /(?:Chrome|Firefox)\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? navigator.userAgent);
+  const client: Client = { name, context, page, engine, version, sockets: [], requestFailures: [],
     pageErrors: [], responseCodes: [], console: [] };
   page.on('pageerror', error => client.pageErrors.push((error.stack ?? error.message).slice(0, 1500)));
   page.on('console', message => {

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium, firefox, type Browser, type Frame } from 'playwright';
+import { chromium, firefox, type Frame } from 'playwright';
 import { sha256, withProjectLock, type Principal, type Project, type ProjectService, type Snapshot } from '../../src/control/index.js';
 import { parseSexpr } from '../../src/worker/geometry.js';
-import { importBrowser, login, matchingResponse, nativeEditorFrame, origin, type Client } from '../shell/browser-harness.js';
+import { importBrowser, login, matchingResponse, nativeEditorFrame, type Client } from '../shell/browser-harness.js';
 // @ts-expect-error Linux process-tree observer from the previous browser qualification.
 import { browserRss } from '../browser/editor.mjs';
 import { boardName, field, many, property } from './native.js';
@@ -80,18 +81,22 @@ export async function makeBenchmarkBrowser() {
   const engines = {chromium,firefox};
   return {
     network,
-    async launch(engine: Engine, driver: Driver, keepCache = false) {
-      const browser = await engines[engine].launch({headless:false,
+    async launch(engine: Engine, driver: Driver, profile?: string) {
+      const browserOptions = {headless:false,
         env: {...process.env,LIBGL_ALWAYS_SOFTWARE:'1'},
         proxy: {server:'http://127.0.0.1:' + address.port,bypass:'127.0.0.1,localhost'},
         ...(engine === 'chromium' ? {args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader',
           '--disable-background-networking','--disable-component-update']} : {firefoxUserPrefs:{
           'webgl.force-enabled':true,'webgl.disabled':false,'datareporting.healthreport.uploadEnabled':false,
+          'browser.cache.disk.enable':true,
         }}),
-      });
+      };
+      const browser = profile ? await engines[engine].launchPersistentContext(profile, {...browserOptions,
+        ignoreHTTPSErrors:true,serviceWorkers:'block',acceptDownloads:true,viewport:{width:1440,height:980}})
+        : await engines[engine].launch(browserOptions);
       try {
         const client = await importBrowser(browser, engine, driver.name, network.denied, network.csp, {
-          preserveHttpCache: keepCache,
+          preserveHttpCache: !!profile,
         });
         return {browser,client};
       } catch (error) {
@@ -107,7 +112,9 @@ type Harness = Awaited<ReturnType<typeof makeBenchmarkBrowser>>;
 async function boardPerformance(harness: Harness, engine: Engine, driver: Driver, project: Project, filename: string,
   uuid: string, scenario: Measurement['scenario'], evidence: string): Promise<Measurement> {
   const sample: Measurement['samples'] = [];
-  const {browser,client} = await harness.launch(engine, driver, true);
+  const isolatedProfile = await mkdtemp(join(tmpdir(),'fab-r4-profile-'));
+  let {browser,client} = await harness.launch(engine, driver, isolatedProfile);
+  const traces: ReturnType<typeof collectBrowser>[] = [];
   let stop = false;
   const started = performance.now();
   const observer = (async () => {
@@ -128,7 +135,12 @@ async function boardPerformance(harness: Harness, engine: Engine, driver: Driver
     const coldMs = performance.now() - started;
     const coldWasmTransfer = await wasmTransfer(cold);
     const url = client.page.url();
-    await client.page.goto(origin + '/help/source');
+    const cookies = await client.context.cookies();
+    assert.deepEqual(client.pageErrors, []);
+    traces.push(collectBrowser(client));
+    await browser.close();
+    ({browser,client} = await harness.launch(engine,driver,isolatedProfile));
+    await client.context.addCookies(cookies);
     const warmStart = performance.now();
     const response = await client.page.goto(url, {waitUntil:'domcontentloaded'});
     assert.equal(response?.status(), 200);
@@ -144,8 +156,10 @@ async function boardPerformance(harness: Harness, engine: Engine, driver: Driver
   } finally {
     stop = true;
     await observer;
-    await writeFile(join(folder,'browser.json'),JSON.stringify(collectBrowser(client),null,2) + '\n');
+    traces.push(collectBrowser(client));
+    await writeFile(join(folder,'browser.json'),JSON.stringify(traces,null,2) + '\n');
     await browser.close();
+    await rm(isolatedProfile,{recursive:true,force:true});
   }
 }
 
@@ -185,13 +199,23 @@ function replaceProperty(expression: string, name: string, next: string, require
 
 const original = {value:'10k',mpn:'0805W8F1002T5E',sku:'C17414'};
 const replacement = {value:'4.7k',mpn:'0805W8F4701T5E',sku:'C17673'};
-const placementStart = (expression: string) => expression.trim().startsWith('(lib_symbols')
-  ? expression.lastIndexOf('(symbol ') : 0;
+function placementStart(expression: string, kind: Target['kind']) {
+  let depth = 0;
+  for (const token of expression.matchAll(/"(?:\\.|[^"\\])*"|[()]|[^\s()"]+/g)) {
+    if (token[0] === '(') {
+      const index = token.index!;
+      if (depth++ === 0 && expression.slice(index + 1,index + kind.length + 2).trimEnd() === kind) return index;
+    } else if (token[0] === ')') {
+      depth--;
+    }
+  }
+  throw new Error('Native selection has no top-level ' + kind + ' expression');
+}
 
 async function qualifyChange(author: Frame, peer: Frame, target: Target,
   beforeValue = original, afterValue = replacement) {
   const before = await blob(author,target.uuid);
-  const startOfItem = placementStart(before);
+  const startOfItem = placementStart(before,target.kind);
   const placement = before.slice(startOfItem);
   const parsed = parseSexpr(placement, target.kind);
   assert.equal(property(parsed,'Value'),beforeValue.value);
@@ -219,7 +243,7 @@ async function qualifyChange(author: Frame, peer: Frame, target: Target,
   assert.deepEqual(result.removed,[]);
   await observe(async () => {
     const observed = await blob(peer,target.uuid);
-    return observed.slice(placementStart(observed)).match(/\(\s*property\s+"Value"\s+"([^"]+)"/)?.[1] === afterValue.value
+    return observed.slice(placementStart(observed,target.kind)).match(/\(\s*property\s+"Value"\s+"([^"]+)"/)?.[1] === afterValue.value
       ? true : undefined;
   },'R51 value on the remote native editor');
   return {tool:target.tool, item:target.uuid, ms:performance.now()-start, operation:result};
@@ -246,7 +270,7 @@ export async function benchmarkCollaborate(options: {harness:Harness;service:Pro
       }
     }
   }
-  const browsers: Browser[] = [];
+  const browsers: {close():Promise<void>}[] = [];
   const clients: Client[] = [];
   try {
     const launch = async (engine: Engine, actor: Driver) => {
