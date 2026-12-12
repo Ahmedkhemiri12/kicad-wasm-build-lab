@@ -1,7 +1,8 @@
 
 import { posix as path } from 'node:path';
 
-type Node = string | Node[];
+export type SExpression = string | SExpression[];
+type Node = SExpression;
 type Point = [number, number];
 type Ring = Point[];
 const same = (a: Point, b: Point) => Math.abs(a[0] - b[0]) <= 0.000001 && Math.abs(a[1] - b[1]) <= 0.000001;
@@ -19,33 +20,35 @@ function number(node: Node | undefined): number {
 }
 const point = (node: Node[]): Point => [number(node[1]), number(node[2])];
 
-function parseBoard(text: string): Node[] {
+export function parseSexpr(text: string, root: string): Node[] {
   const stack: Node[][] = [[]];
   const tokens = /\s+|"(?:\\.|[^"\\])*"|[()]|[^\s()"\\]+/gy;
   for (let offset = 0; offset < text.length;) {
     const match = tokens.exec(text);
-    if (!match) throw new Error('Malformed board S-expression at byte ' + offset);
+    if (!match) throw new Error('Malformed KiCad S-expression at character ' + offset);
     const token = match[0];
     offset += token.length;
     if (/^\s+$/.test(token)) continue;
     const current = stack.at(-1)!;
     if (token === '(') {
-      if (stack.length > 128) throw new Error('Board nesting exceeds limit');
+      if (stack.length > 128) throw new Error('KiCad nesting exceeds limit');
       const list: Node[] = [];
       current.push(list);
       stack.push(list);
     } else if (token === ')') {
-      if (stack.length <= 1) throw new Error('Unexpected board closing delimiter');
+      if (stack.length <= 1) throw new Error('Unexpected KiCad closing delimiter');
       stack.pop();
     } else {
       current.push(token[0] === '"' ? token.slice(1, -1).replace(/\\(.)/g, '$1') : token);
     }
   }
-  const board = stack[0][0];
-  if (stack.length !== 1 || stack[0].length !== 1 || !Array.isArray(board) || board[0] !== 'kicad_pcb')
-    throw new Error('Expected one native board');
-  return board;
+  const tree = stack[0][0];
+  if (stack.length !== 1 || stack[0].length !== 1 || !Array.isArray(tree) || tree[0] !== root)
+    throw new Error('Expected one KiCad S-expression with root ' + root);
+  return tree;
 }
+
+const parseBoard = (text: string) => parseSexpr(text, 'kicad_pcb');
 
 function arc(start: Point, middle: Point, end: Point): Ring {
   const [x, y] = start, [u, v] = middle, [p, q] = end;

@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Add an optional, same-origin editor bridge. Shell UI and styles live outside PCBJam."""
+from pathlib import Path
+import sys
+
+file = Path(sys.argv[1]) / "web/standalone/src/components/WasmTool.tsx"
+source = file.read_text(encoding="utf-8")
+clear = '      if (!awareness) {\n        setPeers([]);\n'
+expose = '      (win as { __pcbjamPresence?: typeof presence }).__pcbjamPresence = presence;\n'
+for anchor in [clear, expose]:
+    if source.count(anchor) != 1:
+        raise RuntimeError(f"Unexpected pinned editor context at {anchor!r}")
+source = source.replace(clear, '''      if (!awareness) {
+        Reflect.deleteProperty(win, "__electronicsShell");
+        setPeers([]);
+''')
+source = source.replace(expose, expose + '''      if (import.meta.env.VITE_ELECTRONICS_SHELL === "1") {
+        Object.assign(win, {
+          __electronicsShell: {
+            peers: () => presence.peers().map((peer) => ({
+              userId: peer.user.id,
+              name: peer.user.name,
+              color: peer.user.color,
+              presenting: awareness.getStates().get(peer.clientId)?.presenting === true,
+            })),
+            follow: (userId: string | null) => {
+              const handle = followRef.current;
+              if (!handle) return false;
+              if (userId === null) {
+                handle.unfollow();
+                return true;
+              }
+              const peer = presence.peers().find((candidate) => candidate.user.id === userId);
+              if (!peer) return false;
+              handle.follow({ userId, clientId: peer.clientId, name: peer.user.name });
+              return true;
+            },
+            present: (enabled: boolean) => {
+              if (!awareness.getLocalState()) return false;
+              awareness.setLocalStateField("presenting", enabled);
+              return true;
+            },
+          },
+        });
+      }
+''')
+file.write_text(source, encoding="utf-8", newline="\n")

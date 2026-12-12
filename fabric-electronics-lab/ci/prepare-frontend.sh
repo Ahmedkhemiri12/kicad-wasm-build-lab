@@ -25,6 +25,9 @@ for file, old, new, count in replacements:
         raise RuntimeError(f"Unexpected pinned standalone input: {file}")
     target.write_text(body.replace(old, new))
 PY
+if [[ $E2E4_PROFILE == shell ]]; then
+  python3 fabric-electronics-lab/ci/patch-editor-shell.py "$SOURCE_DIR"
+fi
 git -C "$SOURCE_DIR" diff --check
 git -C "$SOURCE_DIR" diff -- web/standalone > "$E2E4_EVIDENCE/standalone-overlay.patch"
 
@@ -47,6 +50,9 @@ export VITE_REPO_URL="$origin/help/source" VITE_DOCS_URL="$origin/help" VITE_LAN
 if [[ $E2E4_PROFILE == telemetry ]]; then
   export VITE_YJS_PROVIDER=hocuspocus VITE_YJS_ENDPOINT=wss://127.0.0.1:4173/e2-telemetry-sync
   export VITE_ALLOW_USER_OVERRIDE=1
+elif [[ $E2E4_PROFILE == shell ]]; then
+  export VITE_ELECTRONICS_SHELL=1 VITE_YJS_PROVIDER=hocuspocus
+  export VITE_YJS_ENDPOINT=wss://127.0.0.1:4173/api/v1/classroom/ws VITE_YJS_TOKEN=electronics-cookie-session
 fi
 printf 'origin=%s\nwebsocket=%s\nprovider=%s\nwasm_root=%s\n' "$origin" "${VITE_YJS_ENDPOINT:-}" "$VITE_YJS_PROVIDER" "$VITE_WASM_ROOT" > "$E2E4_EVIDENCE/frontend-config.txt"
 {

@@ -12,7 +12,7 @@ import { FileObjectStore, migrate, ProjectService, withProjectLock } from '../..
 import type { Principal } from '../../src/control/index.js';
 import { hashBytes } from '../../src/worker/formats.js';
 import { makeWorkspace, memoryBytes, NativeSandbox, removeWorkspace } from '../../src/worker/sandbox.js';
-import { kinds, snapshotToolchain, toolchain, VerificationWorker } from '../../src/worker/worker.js';
+import { baseKinds, snapshotToolchain, toolchain, VerificationWorker } from '../../src/worker/worker.js';
 import type { JobKind } from '../../src/worker/worker.js';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Gate E4 qualification is CI-only');
@@ -198,7 +198,7 @@ try {
   });
 
   const completed = resultRows;
-  for (const kind of kinds) {
+  for (const kind of baseKinds) {
     const input = { snapshotId: snapshot.id, requestedBy: owner.userId, kind,
       ...(kind === 'drc' ? { rulesPath: 'lab-rules.kicad_dru' } : {}) };
     const first = await worker.run(input);

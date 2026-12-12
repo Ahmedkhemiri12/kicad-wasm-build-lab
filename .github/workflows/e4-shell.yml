@@ -1,0 +1,130 @@
+name: Electronics Lab E4 Shell
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        type: choice
+        description: Qualification profile
+        options: [hygiene, catalog, worker, shell, load, all]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e4-shell-${{ github.ref }}-${{ inputs.profile }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.event.repository.private == false
+    name: E4 Shell ${{ matrix.profile }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(inputs.profile == 'all' && '["hygiene","catalog","worker","shell","load"]' || format('["{0}"]', inputs.profile)) }}
+    services:
+      postgres:
+        image: postgres:14-bookworm
+        env:
+          POSTGRES_USER: lab_ci
+          POSTGRES_PASSWORD: disposable-local-ci
+          POSTGRES_DB: lab_ci
+        ports:
+          - 15432:5432
+        options: --health-cmd "pg_isready -U lab_ci -d lab_ci" --health-interval 5s --health-timeout 4s --health-retries 12
+    env:
+      E2E4_PROFILE: ${{ matrix.profile }}
+      SOURCE_DIR: ${{ github.workspace }}/upstream
+      EDITOR_DIR: ${{ github.workspace }}/artifacts/editor
+      E05_EVIDENCE: ${{ github.workspace }}/receipts/E4_Shell
+      E2E4_EVIDENCE: ${{ github.workspace }}/receipts/E4_Shell
+      E4S_EVIDENCE: ${{ github.workspace }}/receipts/E4_Shell
+      E4_SHELL_RECEIPTS_DIR: ${{ github.workspace }}/receipts/E4_Shell
+      EDITOR_CACHE: editor-result-v1-48944745243-1-38ae0b1766bf73d5dd29196b9f26616b12dd6bf5
+      DATABASE_URL: postgresql://lab_ci:disposable-local-ci@127.0.0.1:15432/lab_ci
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out electronics qualification code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Restore exact cached editor and provenance
+        id: editor
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            artifacts/editor
+            evidence
+          key: ${{ env.EDITOR_CACHE }}
+          fail-on-cache-miss: true
+
+      - name: Acquire public pinned source and verify editor hashes
+        env:
+          EXACT_CACHE_HIT: ${{ steps.editor.outputs.cache-hit }}
+        run: |
+          bash scripts/acquire-source.sh "$SOURCE_DIR" "$E4S_EVIDENCE/source"
+          python3 scripts/e05-verify-cache.py
+
+      - name: Select Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Install locked laboratory dependencies and private runner state
+        run: bash fabric-electronics-lab/ci/prepare-runner.sh
+
+      - name: Export and verify exact CSP patches
+        if: matrix.profile == 'hygiene'
+        run: |
+          node fabric-electronics-lab/ci/prepare-csp-sidecar.mjs "$EDITOR_DIR" "$E2_PROFILE_DIR/csp-audit" "$E4S_EVIDENCE"
+          python3 fabric-electronics-lab/ci/export-csp-patch.py "$EDITOR_DIR" "$E2_PROFILE_DIR/csp-audit" "$E4S_EVIDENCE" "$SOURCE_DIR"
+
+      - name: Build shell and browser-only editor frontend
+        if: matrix.profile == 'shell'
+        run: |
+          bash fabric-electronics-lab/ci/prepare-frontend.sh
+          npm --prefix fabric-electronics-lab run build:shell
+
+      - name: Prepare signed native KiCad
+        if: matrix.profile != 'load'
+        id: native
+        run: bash scripts/prepare-native-reference.sh "$E4S_EVIDENCE/native-reference"
+
+      - name: Execute qualification profile
+        timeout-minutes: 25
+        env:
+          NATIVE_KICAD_APP_RUN: ${{ steps.native.outputs.apprun }}
+        run: bash fabric-electronics-lab/ci/run-e4-shell.sh
+
+      - name: Type-check integrated TypeScript lab
+        if: always() && matrix.profile == 'shell'
+        run: |
+          cd fabric-electronics-lab
+          npm run typecheck 2>&1 | tee "$E4S_EVIDENCE/typescript.log"
+
+      - name: Hash qualification receipts
+        if: always()
+        run: |
+          mkdir -p "$E4S_EVIDENCE"
+          cd "$E4S_EVIDENCE"
+          find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -r -0 sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          for report in 0*.md; do
+            if [[ -f $report ]]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+
+      - name: Publish hashed engineering receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: E4_Shell-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: receipts/E4_Shell
+          if-no-files-found: error
+          retention-days: 7

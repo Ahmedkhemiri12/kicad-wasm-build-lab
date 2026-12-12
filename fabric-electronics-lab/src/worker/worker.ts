@@ -5,20 +5,33 @@ import { dirname, join } from 'node:path';
 import type { Pool } from 'pg';
 import { canonicalFabricationFile, canonicalNativeReport, canonicalStep, deterministicJson, deterministicZip, hashBytes } from './formats.js';
 import { fabricationLayers, readGeometry } from './geometry.js';
+import { mcadManifestSchema } from './geometry-contract.js';
+import { makeVisualDiff } from './design-review.js';
 import { defaultTimeoutMs, makeWorkspace, maxOutputBytes, memoryBytes, NativeSandbox, removeWorkspace } from './sandbox.js';
 import type { CommandReceipt, Workspace } from './sandbox.js';
+import { makeSpiceAnalysis, parseSpiceAnalysis, type SpiceAnalysis } from './spice.js';
 
 export const toolchain = 'kicad-cli/10.0.7';
 export const snapshotToolchain = 'kicad-native-10.0.7';
-export const kinds = ['erc', 'drc', 'mfg_pack', 'mcad_package'] as const;
+export const baseKinds = ['erc', 'drc', 'mfg_pack', 'mcad_package'] as const;
+export const kinds = [...baseKinds, 'visual_diff', 'spice'] as const;
 export type JobKind = typeof kinds[number];
 
 type InputFile = { path: string; sha256: string; bytes: number };
-type Snapshot = { id: string; toolchainId: string; manifestSha256: string; manifest: InputFile[] };
+type Snapshot = { id: string; projectId: string; toolchainId: string; manifestSha256: string; manifest: InputFile[] };
 type ObjectStore = { get(sha256: string): Promise<Buffer>; put(bytes: Buffer, sha256?: string): Promise<string> };
-type Inputs = { snapshotId: string; requestedBy: string; kind: JobKind; boardPath?: string; schematicPath?: string; rulesPath?: string };
+export type VerificationInput = {
+  snapshotId: string; snapshotBId?: string; requestedBy: string; kind: JobKind;
+  boardPath?: string; schematicPath?: string; rulesPath?: string;
+  boardPathB?: string; schematicPathB?: string; spiceAnalysis?: SpiceAnalysis;
+};
 type RunnerOptions = { db: Pool; store: ObjectStore; getSnapshot(id: string): Promise<Snapshot | null | undefined>;
-  appRun: string; appBinarySha256: string };
+  appRun: string; appBinarySha256: string;
+  catalogBom?: {
+    arguments: readonly string[];
+    audit(snapshotId: string, csv: Buffer): Promise<Parameters<typeof deterministicJson>[0]>;
+  };
+};
 type Artifact = { name: string; bytes: number; sha256: string };
 const hashPattern = /^[0-9a-f]{64}$/;
 const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -51,13 +64,20 @@ function chooseFile(manifest: InputFile[], extension: string, requested?: string
   return paths[0];
 }
 
-function validateInputs(input: Inputs) {
+function validateInputs(input: VerificationInput) {
   if (!kinds.includes(input.kind) || !uuidPattern.test(input.snapshotId)
     || !/^[a-zA-Z0-9_.@:-]{1,128}$/.test(input.requestedBy)) {
     throw new Error('Invalid verification job identity');
   }
   if (input.rulesPath !== undefined && input.kind !== 'drc')
     throw new Error('A custom ruleset is only applicable to drc jobs');
+  if (input.kind === 'visual_diff' && (!input.snapshotBId || !uuidPattern.test(input.snapshotBId)))
+    throw new Error('Visual diff requires a second immutable snapshot');
+  if (input.kind !== 'visual_diff' &&
+      [input.snapshotBId, input.boardPathB, input.schematicPathB].some(value => value !== undefined))
+    throw new Error('A second snapshot is only applicable to visual diff jobs');
+  if (input.spiceAnalysis !== undefined && input.kind !== 'spice')
+    throw new Error('A SPICE analysis is only applicable to spice jobs');
 }
 
 async function materialize(snapshot: Snapshot, store: ObjectStore, workspace: Workspace) {
@@ -128,17 +148,27 @@ export class VerificationWorker {
     return new VerificationWorker(options, sandbox);
   }
 
-  async run(input: Inputs) {
+  async run(input: VerificationInput) {
     validateInputs(input);
     const snapshot = await this.options.getSnapshot(input.snapshotId);
     if (!snapshot || snapshot.id !== input.snapshotId)
       throw new Error('Expected the immutable requested snapshot');
     if (![snapshotToolchain, toolchain].includes(snapshot.toolchainId))
       throw new Error('This worker requires a KiCad 10.0.7 snapshot');
+    let comparison: Snapshot | undefined;
+    if (input.snapshotBId) {
+      const second = await this.options.getSnapshot(input.snapshotBId);
+      if (!second || second.id !== input.snapshotBId || second.projectId !== snapshot.projectId ||
+          ![snapshotToolchain, toolchain].includes(second.toolchainId))
+        throw new Error('Expected the immutable requested KiCad 10.0.7 comparison snapshot');
+      comparison = second;
+    }
+    const spice = input.kind === 'spice' ? parseSpiceAnalysis(input.spiceAnalysis) : undefined;
 
     const workspace = await makeWorkspace();
+    let workspaceB: Workspace | undefined;
     const id = randomUUID();
-    const commands: CommandReceipt[] = [];
+    const commands: (CommandReceipt & { engine: 'kicad-cli' | 'ngspice' | 'rsvg-convert' })[] = [];
     const originals: Artifact[] = [];
     const results = new Map<string, Buffer>();
     let rulesSha256: string | null = null;
@@ -148,20 +178,24 @@ export class VerificationWorker {
 
     try {
       await db.query(
-        'INSERT INTO verification_jobs (id,snapshot_id,kind,requested_by) VALUES ($1,$2,$3,$4)',
-        [id, input.snapshotId, input.kind, input.requestedBy],
+        'INSERT INTO verification_jobs (id,snapshot_id,snapshot_b_id,kind,requested_by) VALUES ($1,$2,$3,$4,$5)',
+        [id, input.snapshotId, comparison?.id ?? null, input.kind, input.requestedBy],
       );
       inserted = true;
       await materialize(snapshot, store, workspace);
       const deadline = performance.now() + defaultTimeoutMs;
-      const run = (args: string[]) => {
-        const receipt = this.sandbox.exec(workspace, args, deadline - performance.now());
-        commands.push(receipt);
+      const runIn = (working: Workspace, args: string[], engine: 'kicad-cli' | 'ngspice' | 'rsvg-convert') => {
+        const remaining = deadline - performance.now();
+        const receipt = engine === 'ngspice' ? this.sandbox.execSpice(working, args, remaining)
+          : engine === 'rsvg-convert' ? this.sandbox.execRaster(working, args, remaining)
+            : this.sandbox.exec(working, args, remaining);
+        commands.push({ engine, ...receipt });
         if (receipt.status !== 0 || receipt.error) {
-          throw new Error('Signed KiCad command failed: ' + JSON.stringify(receipt).slice(0, 4000));
+          throw new Error(engine + ' sandboxed command failed: ' + JSON.stringify(receipt).slice(0, 4000));
         }
         return receipt;
       };
+      const run = (args: string[]) => runIn(workspace, args, 'kicad-cli');
       if (run(['version']).stdout.trim() !== '10.0.7') throw new Error('Unexpected signed KiCad CLI version');
       const readRaw = async (name: string) => {
         const raw = await rawOutput(workspace, name);
@@ -170,8 +204,8 @@ export class VerificationWorker {
       };
 
       let board: string | undefined, schematic: string | undefined;
-      if (input.kind !== 'erc') board = chooseFile(snapshot.manifest, '.kicad_pcb', input.boardPath);
-      if (input.kind === 'erc' || input.kind === 'mfg_pack') {
+      if (input.kind !== 'erc' && input.kind !== 'spice') board = chooseFile(snapshot.manifest, '.kicad_pcb', input.boardPath);
+      if (input.kind === 'erc' || input.kind === 'mfg_pack' || input.kind === 'visual_diff' || input.kind === 'spice') {
         schematic = chooseFile(snapshot.manifest, '.kicad_sch', input.schematicPath, board?.replace(/\.kicad_pcb$/, '.kicad_sch'));
       }
 
@@ -211,7 +245,8 @@ export class VerificationWorker {
             '-o', '/output/', relativeInput(board!)]);
           run(['pcb', 'export', 'drill', '--format', 'excellon', '--drill-origin', 'absolute',
             '--excellon-units', 'mm', '--excellon-separate-th', '-o', '/output/', relativeInput(board!)]);
-          run(['sch', 'export', 'bom', '-o', relativeOutput('bom.csv'), relativeInput(schematic!)]);
+          run(['sch', 'export', 'bom', ...(this.options.catalogBom?.arguments ?? []),
+            '-o', relativeOutput('bom.csv'), relativeInput(schematic!)]);
           run(['pcb', 'export', 'pos', '--format', 'csv', '--units', 'mm',
             '--side', 'both', '-o', relativeOutput('cpl.csv'), relativeInput(board!)]);
           const files = await readdir(workspace.output);
@@ -224,6 +259,10 @@ export class VerificationWorker {
             results.set(name, canonicalFabricationFile(name, raw));
           }
           assertFabrication(results);
+          if (this.options.catalogBom) {
+            const catalog = await this.options.catalogBom.audit(snapshot.id, results.get('bom.csv')!);
+            results.set('catalog-audit.json', deterministicJson(catalog));
+          }
           results.set('mfg_pack.zip', deterministicZip(results));
           break;
         }
@@ -235,9 +274,33 @@ export class VerificationWorker {
             '-o', relativeOutput(name), relativeInput(board!)]);
           const step = canonicalStep(await readRaw(name));
           results.set(name, step);
-          const manifest = { ...geometry, snapshotManifestSha256: snapshot.manifestSha256,
-            toolchain, step: { name, bytes: step.length, sha256: hashBytes(step) } };
+          const manifest = mcadManifestSchema.parse({ ...geometry, snapshotManifestSha256: snapshot.manifestSha256,
+            toolchain, step: { name, bytes: step.length, sha256: hashBytes(step) } });
           results.set('fabric-ecad-mcad.json', deterministicJson(manifest));
+          break;
+        }
+        case 'visual_diff': {
+          workspaceB = await makeWorkspace();
+          await materialize(comparison!, store, workspaceB);
+          const boardB = chooseFile(comparison!.manifest, '.kicad_pcb', input.boardPathB, board);
+          const schematicB = chooseFile(comparison!.manifest, '.kicad_sch', input.schematicPathB,
+            boardB.replace(/\.kicad_pcb$/, '.kicad_sch'));
+          const review = await makeVisualDiff(
+            { workspace, snapshotId: snapshot.id, manifestSha256: snapshot.manifestSha256, board: board!, schematic: schematic! },
+            { workspace: workspaceB, snapshotId: comparison!.id, manifestSha256: comparison!.manifestSha256,
+              board: boardB, schematic: schematicB },
+            (working, args) => runIn(working, args, 'kicad-cli'),
+            (working, args) => runIn(working, args, 'rsvg-convert'),
+          );
+          for (const [name, bytes] of review) results.set(name, bytes);
+          break;
+        }
+        case 'spice': {
+          const analysis = await makeSpiceAnalysis(workspace, schematic!, spice!,
+            (working, args) => runIn(working, args, 'kicad-cli'),
+            (working, args) => runIn(working, args, 'ngspice'),
+          );
+          for (const [name, bytes] of analysis) results.set(name, bytes);
           break;
         }
       }
@@ -250,9 +313,11 @@ export class VerificationWorker {
       }
       const outputSha256 = hashBytes(deterministicJson(files));
       const receipt = { jobId: id, snapshotId: snapshot.id, kind: input.kind, status: 'succeeded',
+        ...(comparison ? { snapshotBId: comparison.id, snapshotBManifestSha256: comparison.manifestSha256 } : {}),
         snapshotManifestSha256: snapshot.manifestSha256, rulesSha256, toolchain,
         nativeBinarySha256: this.options.appBinarySha256, outputSha256, files, rawFiles: originals, commands,
-        sandbox: { memoryBytes, defaultTimeoutMs, maxOutputBytes, network: 'new network namespace' },
+        sandbox: { memoryBytes, defaultTimeoutMs, maxOutputBytes, network: 'new network namespace',
+          ...(input.kind === 'spice' ? { simulatorCpuSeconds: 30, simulatorTimeoutMs: 30_000 } : {}) },
         normalization: ['canonical JSON key and rule-finding order', 'fixed native export timestamps', 'sorted ZIP entries and fixed entry dates'] };
       const receiptBytes = deterministicJson(receipt);
       const receiptSha256 = hashBytes(receiptBytes);
@@ -266,6 +331,7 @@ export class VerificationWorker {
     } catch (error) {
       if (inserted) {
         const failure = { jobId: id, snapshotId: snapshot.id, kind: input.kind, status: 'failed',
+          ...(comparison ? { snapshotBId: comparison.id, snapshotBManifestSha256: comparison.manifestSha256 } : {}),
           snapshotManifestSha256: snapshot.manifestSha256, rulesSha256, toolchain,
           nativeBinarySha256: this.options.appBinarySha256, rawFiles: originals, commands, error: String(error) };
         const bytes = deterministicJson(failure);
@@ -282,7 +348,7 @@ export class VerificationWorker {
       }
       throw error;
     } finally {
-      await removeWorkspace(workspace);
+      await Promise.all([removeWorkspace(workspace), ...(workspaceB ? [removeWorkspace(workspaceB)] : [])]);
     }
   }
 }

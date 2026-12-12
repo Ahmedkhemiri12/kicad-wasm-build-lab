@@ -17,7 +17,7 @@ const MIME = new Map([
 ]);
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
-function securityHeaders(html, allowSocket) {
+function securityHeaders(html, allowSocket, allowSameOriginFrame) {
   const scriptHashes = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
     .filter(([, attrs]) => !/\bsrc\s*=/.test(attrs))
     .map(([, , code]) => "'sha256-" + createHash('sha256').update(code.replace(/\r\n?/g, '\n')).digest('base64') + "'");
@@ -28,7 +28,9 @@ function securityHeaders(html, allowSocket) {
       ["script-src 'self' 'wasm-unsafe-eval'", ...scriptHashes].join(' '),
       "script-src-attr 'none'", "style-src 'self' 'unsafe-inline'",
       "img-src 'self' data: blob:", "font-src 'self' data:",
-      "worker-src 'self' blob:", "frame-src 'none'", "frame-ancestors 'none'",
+      "worker-src 'self' blob:",
+      allowSameOriginFrame ? "frame-src 'self'" : "frame-src 'none'",
+      allowSameOriginFrame ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
       "object-src 'none'", "form-action 'self'", "base-uri 'none'",
     ].join('; '),
     'Cross-Origin-Opener-Policy': 'same-origin',
@@ -91,14 +93,15 @@ export function json(res, code, body) {
   res.end(encoded);
 }
 
-export async function makeStaticHost({ dist, editorDir, compressedDir, tlsDir, route, wasmRoot, allowSocket = false }) {
+export async function makeStaticHost({ dist, editorDir, compressedDir, tlsDir, route, wasmRoot, allowSocket = false, shellDist }) {
   if (!/^\/wasm\/[a-f0-9]{64}$/.test(wasmRoot)) throw new Error('Expected content-addressed WASM bundle path');
   const assets = new Map();
   await mkdir(compressedDir, { recursive: false });
   await indexAssets(dist, '', compressedDir, assets);
   await indexAssets(editorDir, wasmRoot, compressedDir, assets);
+  if (shellDist) await indexAssets(shellDist, '/shell', compressedDir, assets);
   const html = await readFile(assets.get('/index.html').raw.file, 'utf8');
-  const headers = securityHeaders(html, allowSocket);
+  const headers = securityHeaders(html, allowSocket, !!shellDist);
   const requests = [];
   const server = https.createServer({
     cert: await readFile(path.join(tlsDir, 'cert.pem')),
@@ -127,7 +130,8 @@ export async function makeStaticHost({ dist, editorDir, compressedDir, tlsDir, r
         return res.end(req.method === 'HEAD' ? undefined : body);
       }
       const appRoute = pathname === '/' || /^\/default\/projects\/[^/]+(?:\/[^/]+\.kicad_(pcb|sch))?$/.test(pathname);
-      const row = assets.get(pathname) ?? (appRoute ? assets.get('/index.html') : null);
+      const shellPage = shellDist && pathname === '/workspace' ? assets.get('/shell/index.html') : null;
+      const row = shellPage ?? assets.get(pathname) ?? (appRoute ? assets.get('/index.html') : null);
       if (!row) return json(res, 404, { error: 'Local path not found' });
       const selected = preferredEncoding(req.headers['accept-encoding'], row);
       if (!selected) return json(res, 406, { error: 'No accepted encoding' });

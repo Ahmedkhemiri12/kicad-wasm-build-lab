@@ -69,7 +69,8 @@ export class NativeSandbox {
     return new NativeSandbox(appRun);
   }
 
-  private run(workspace: Workspace, binary: string, args: string[], timeoutMs: number): CommandReceipt {
+  private run(workspace: Workspace, binary: string, args: string[], timeoutMs: number,
+    profile?: 'spice' | 'raster'): CommandReceipt {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > defaultTimeoutMs)
       throw new Error('Native verification timeout is invalid');
     const launcher = [
@@ -88,8 +89,10 @@ export class NativeSandbox {
       '--setenv', 'XDG_DATA_HOME', '/tmp/data', '--setenv', 'LC_ALL', 'C.UTF-8',
       '--setenv', 'TZ', 'UTC', '--setenv', 'KICAD10_3DMODEL_DIR', '/offline-models',
       '--setenv', 'OMP_NUM_THREADS', '1',
+      ...(profile === 'spice' ? ['--setenv', 'SPICE_ASCIIRAWFILE', '1'] : []),
       '--', '/usr/bin/prlimit', '--as=' + memoryBytes + ':' + memoryBytes,
       '--fsize=' + maxOutputBytes + ':' + maxOutputBytes, '--nofile=256:256', '--core=0:0',
+      ...(profile ? ['--cpu=30:30'] : []),
       '--', binary, ...args,
     ];
     // SIGKILL terminates the launcher, and its PID-namespace reaper terminates all descendants.
@@ -104,6 +107,14 @@ export class NativeSandbox {
 
   exec(workspace: Workspace, args: string[], timeoutMs: number): CommandReceipt {
     return this.run(workspace, '/opt/kicad/AppRun', ['kicad-cli', ...args], timeoutMs);
+  }
+
+  execSpice(workspace: Workspace, args: string[], timeoutMs: number): CommandReceipt {
+    return this.run(workspace, '/usr/bin/ngspice', args, Math.min(30_000, timeoutMs), 'spice');
+  }
+
+  execRaster(workspace: Workspace, args: string[], timeoutMs: number): CommandReceipt {
+    return this.run(workspace, '/usr/bin/rsvg-convert', args, Math.min(30_000, timeoutMs), 'raster');
   }
 
   verifyIsolation(workspace: Workspace, port: number): CommandReceipt {

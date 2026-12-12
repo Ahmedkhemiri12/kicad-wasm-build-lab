@@ -14,12 +14,15 @@ const maxFrame = 1024 * 1024;
 type Session = {
   transport: WebSocket;
   token: string;
+  wireToken: string;
   userId: string;
   room: ReturnType<typeof parseRoom>;
 };
 type Settings = Parameters<typeof createClassroom>[0];
 
-export function attachGateway(httpServer: Pick<Server, "on" | "off">, { origin, ...settings }: Settings & { origin: string }) {
+export function attachGateway(httpServer: Pick<Server, "on" | "off">, { origin, sessionFromCookie, ...settings }: Settings & {
+  origin: string; sessionFromCookie?: (cookie: string | null) => string | undefined;
+}) {
   const validOrigin = new URL(origin).origin;
   const classroom = createClassroom(settings);
   const clients = new Map<WebSocket, Session>();
@@ -30,12 +33,15 @@ export function attachGateway(httpServer: Pick<Server, "on" | "off">, { origin, 
     quiet: true,
     timeout: 60_000,
     unloadImmediately: true,
-    async onAuthenticate({ token, documentName, connectionConfig }) {
-      if (token.length > 2048) throw new Error('Classroom access denied');
+    async onAuthenticate({ token: wireToken, documentName, connectionConfig, requestHeaders }) {
+      const token = wireToken === 'electronics-cookie-session'
+        ? sessionFromCookie?.(requestHeaders.get('cookie'))
+        : wireToken;
+      if (!token || token.length > 2048) throw new Error('Classroom access denied');
       const room = parseRoom(documentName);
       const { userId, readOnly } = await classroom.authorize(token, room);
       connectionConfig.readOnly = readOnly;
-      return { userId, token, room };
+      return { userId, token, wireToken, room };
     },
     async onLoadDocument({ context, document }) {
       Y.applyUpdate(document, await classroom.load(context.token, context.room));
@@ -58,13 +64,15 @@ export function attachGateway(httpServer: Pick<Server, "on" | "off">, { origin, 
       connection.readOnly = false;
     },
     async onTokenSync({ context, token }) {
-      if (token !== context.token) throw new Error('Reconnect with the new classroom token');
-      await classroom.authorize(token, context.room);
+      if (token !== context.wireToken) throw new Error('Reconnect with the new classroom token');
+      await classroom.authorize(context.token, context.room);
     },
     async beforeHandleAwareness({ context, states }) {
       if (!context) { states.clear(); return; }
       for (const [id, state] of states) {
-        states.set(id, { ...state, user: { id: context.userId, name: context.userId } });
+        const color = typeof state.user?.color === 'string' && /^#[0-9a-f]{6}$/i.test(state.user.color)
+          ? state.user.color : '#14b8a6';
+        states.set(id, { ...state, user: { id: context.userId, name: context.userId, color } });
       }
     },
   });

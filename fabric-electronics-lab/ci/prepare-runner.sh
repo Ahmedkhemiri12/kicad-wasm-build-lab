@@ -17,25 +17,31 @@ echo "::add-mask::$jwt"
   echo "E2_RECEIPTS_DIR=$E2E4_EVIDENCE"
   echo "E3_RECEIPTS_DIR=$E2E4_EVIDENCE"
   echo "E4_EVIDENCE=$E2E4_EVIDENCE"
+  echo "E4S_SHELL_DIST=$profile/shell-dist"
 } >> "$GITHUB_ENV"
 cp fabric-electronics-lab/package-lock.json "$E2E4_EVIDENCE/lab-package-lock.json"
 node --version > "$E2E4_EVIDENCE/node-version.txt"
 
-if [[ $E2E4_PROFILE != E4 ]]; then
+if [[ $E2E4_PROFILE == telemetry || $E2E4_PROFILE == E2 || $E2E4_PROFILE == E3 || $E2E4_PROFILE == shell ]]; then
   (
     cd fabric-electronics-lab
     npx --no-install playwright install --with-deps chromium firefox
   )
   sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri libglx-mesa0
-else
+fi
+
+if [[ $E2E4_PROFILE == E4 || $E2E4_PROFILE == hygiene || $E2E4_PROFILE == catalog || $E2E4_PROFILE == worker || $E2E4_PROFILE == shell ]]; then
   sudo apt-get update
   sudo apt-get install -y --no-install-recommends bubblewrap
+fi
+if [[ $E2E4_PROFILE == worker || $E2E4_PROFILE == shell ]]; then
+  sudo apt-get install -y --no-install-recommends ngspice librsvg2-bin
 fi
 
 if [[ $E2E4_PROFILE == E3 ]]; then
   npm ci --no-audit --no-fund --prefix "$SOURCE_DIR/tests"
 fi
-if [[ $E2E4_PROFILE == telemetry || $E2E4_PROFILE == E2 ]]; then
+if [[ $E2E4_PROFILE == telemetry || $E2E4_PROFILE == E2 || $E2E4_PROFILE == shell ]]; then
   mkdir -m 700 "$profile/tls"
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 \
     -addext subjectAltName=IP:127.0.0.1 -keyout "$profile/tls/key.pem" \
