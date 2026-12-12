@@ -251,9 +251,10 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
     return generation === 1 ? 'Initial import' : 'Revision ' + (generation - 1);
   }
   const shown = review.filter(row => !row.parent_id && (!reviewFilter || row.target_ref.toLowerCase().includes(reviewFilter.toLowerCase())));
-  const latest = (kind: string) => jobs.find(job => job.kind === kind && job.status === 'succeeded');
+  const latestForRevision = (kind: string) => jobs.find(job =>
+    job.snapshot_id === head?.id && job.kind === kind && job.status === 'succeeded');
   const download = (job: Job, file: string) => jobPath + '/' + job.id + '/files/' + file;
-  const mfg = latest('mfg_pack'), mcad = latest('mcad_package');
+  const mfg = latestForRevision('mfg_pack'), mcad = latestForRevision('mcad_package');
   const presentPeer = peers.find(peer => peer.presenting) ?? peers[0];
   const probeInstance = useShellCrossProbe(frame, { projectId, userId, tool, editorUrl, canDrive, select,
     hasCounterpart: Boolean(head?.manifest.some(entry => entry.path.endsWith(tool === 'PCB' ? '.kicad_sch' : '.kicad_pcb'))),
@@ -368,7 +369,7 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
         {pane === 'Verify & Export' && <section className="panel">
           <header className="panel-title"><div><h1>Verify & Export</h1><p>{head ? revision(head.generation) : 'Current revision'} · Signed KiCad 10.0.7</p></div></header>
           <div className="check-grid">{jobKinds.map((check) => {
-            const job = latest(check.id);
+            const job = latestForRevision(check.id);
             return <article className="check-card" key={check.id}><ShieldCheck size={19}/><h2>{check.label}</h2>
               <p>{job ? job.findings === null ? 'Output ready' : job.findings + ' findings' : 'Awaiting verification'}</p>
               <button onClick={() => runCheck(check.id)} disabled={!!busy || !['owner','editor','tutor'].includes(role)}>{check.label}</button>
@@ -413,7 +414,7 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
           <section className="drawer-block">
             <h2>Latest checks</h2>
             <dl>{[['erc','ERC'],['drc','DRC'],['mfg_pack','DFM']].map(([kind,label]) => {
-              const job = latest(kind);
+              const job = latestForRevision(kind);
               return <div key={kind}><dt>{label}</dt><dd>{job ? job.findings === null ? 'Output checked' : job.findings + ' findings' : 'Pending'}</dd></div>;
             })}</dl>
           </section>

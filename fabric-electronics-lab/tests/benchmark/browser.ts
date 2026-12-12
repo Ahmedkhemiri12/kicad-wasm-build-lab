@@ -5,13 +5,15 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium, firefox, type Frame } from 'playwright';
+import { chromium, firefox, type Frame, type Locator } from 'playwright';
 import { sha256, withProjectLock, type Principal, type Project, type ProjectService, type Snapshot } from '../../src/control/index.js';
+import { deterministicJson } from '../../src/worker/formats.js';
 import { parseSexpr } from '../../src/worker/geometry.js';
+import type { VerificationWorker } from '../../src/worker/worker.js';
 import { importBrowser, login, matchingResponse, nativeEditorFrame, type Client } from '../shell/browser-harness.js';
 // @ts-expect-error Linux process-tree observer from the previous browser qualification.
 import { browserRss } from '../browser/editor.mjs';
-import { boardName, field, many, property } from './native.js';
+import { boardName, field, many, property, recheckNative } from './native.js';
 
 const sensorSheet = 'sensors_safety.kicad_sch';
 const fixtureBoard = 'worker-fixture.kicad_pcb';
@@ -25,6 +27,8 @@ interface NativeModule {
 type Driver = { name: string; token: string; principal: Principal };
 type Engine = 'chromium' | 'firefox';
 type Target = {kind: 'footprint' | 'symbol'; file: string; uuid: string; tool: 'PCB' | 'Schematic'};
+type BrowserJob = Awaited<ReturnType<VerificationWorker['run']>>;
+const verificationActions = [['Run ERC', 'erc'], ['Run DRC', 'drc']] as const;
 export type Measurement = { engine: Engine; scenario: 'small' | 'benchmark'; version: string; coldMs: number;
   warmMs: number; peakRssKiB: number; samples: {ms:number;rssKiB:number;processes:number}[];
   coldWasmTransfer: number; warmWasmTransfer: number };
@@ -41,10 +45,27 @@ function partId(native: Buffer, kind: Target['kind'], reference: string) {
 function button(client: Client, name: string) {
   return client.page.getByRole('button', {name,exact:true});
 }
-async function send<T>(client: Client, label: string, route: string, expected = 200) {
-  const [response] = await Promise.all([matchingResponse(client.page, 'POST', route), button(client, label).click()]);
+async function send<T>(client: Client, label: string, route: string, expected = 200, timeout?: number) {
+  const [response] = await Promise.all([matchingResponse(client.page, 'POST', route, timeout), button(client, label).click()]);
   assert.equal(response.status(),expected, label + ': ' + (await response.text()).slice(0,800));
   return response.json() as Promise<T>;
+}
+
+function verificationCard(client: Client, label: string) {
+  return client.page.locator('article').filter({ has: client.page.getByRole('heading', { name:label, exact:true }) });
+}
+
+async function downloadJobFile(client: Client, link: Locator, route: string, job: BrowserJob, name: string, evidence: string) {
+  const artifact = job.files.find(file => file.name === name);
+  assert(artifact, 'Job file missing: ' + name);
+  assert.equal(await link.getAttribute('href'), route + '/' + job.jobId + '/files/' + name);
+  const [download] = await Promise.all([client.page.waitForEvent('download'), link.click()]);
+  const destination = join(evidence,'e7-browser-' + name);
+  await download.saveAs(destination);
+  const bytes = await readFile(destination);
+  assert.equal(bytes.length,artifact.bytes);
+  assert.equal(sha256(bytes),artifact.sha256);
+  return {bytes,artifact};
 }
 async function checkDrive(client: Client, canDrive: boolean) {
   await client.page.waitForFunction(value => {
@@ -284,6 +305,9 @@ export async function benchmarkCollaborate(options: {harness:Harness;service:Pro
   const browsers: {close():Promise<void>}[] = [];
   const clients: Client[] = [];
   const edits: (Awaited<ReturnType<typeof qualifyChange>> & {direction:string})[] = [];
+  const browserJobs: {kind:BrowserJob['kind'];snapshotSha256:string;artifact:BrowserJob['files'][number]}[] = [];
+  let baselineReportsVisible = false;
+  let staleReportsHidden = false;
   try {
     const launch = async (engine: Engine, actor: Driver) => {
       const {browser,client} = await harness.launch(engine,actor);
@@ -295,6 +319,14 @@ export async function benchmarkCollaborate(options: {harness:Harness;service:Pro
     const [a,b] = await Promise.all([launch('chromium',student),launch('firefox',tutor)]);
     const api = '/api/v1/electronics_projects/' + project.id + '/classroom';
     const review = '/api/v1/projects/' + project.id + '/annotations';
+    const jobs = '/api/v1/projects/' + project.id + '/jobs';
+    await button(a,'Verify & Export').click();
+    for (const [label] of verificationActions) {
+      const card = verificationCard(a,label);
+      await card.getByText('0 findings',{exact:true}).waitFor();
+      await card.getByRole('link',{name:'Download JSON'}).waitFor();
+    }
+    baselineReportsVisible = true;
     const both = async (target: Target) => Promise.all(clients.map(async client => {
       await button(client,target.tool).click();
       if (target.tool === 'Schematic') await client.page.getByRole('combobox',{name:'Schematic sheet'}).selectOption(target.file);
@@ -349,16 +381,63 @@ export async function benchmarkCollaborate(options: {harness:Harness;service:Pro
     assert.deepEqual(audit.filter(row => row.kind.startsWith('drive.')).map(row => row.kind),
       ['drive.requested','drive.granted','drive.revoked']);
     assert.equal(audit.filter(row => row.kind === 'annotation.created').length,2);
+
+    await button(a,'Verify & Export').click();
+    await a.page.getByText('Revision 2 · Signed KiCad 10.0.7',{exact:true}).waitFor();
+    for (const [label] of verificationActions) {
+      const card = verificationCard(a,label);
+      await card.getByText('Awaiting verification',{exact:true}).waitFor();
+      assert.equal(await card.getByRole('link',{name:'Download JSON'}).count(),0);
+    }
+    staleReportsHidden = true;
+    const runBrowserJob = async (label: string, kind: BrowserJob['kind'], target: Snapshot) => {
+      const {job} = await send<{job:BrowserJob}>(a,label,jobs,201,150_000);
+      assert.equal(job.kind,kind);
+      assert.equal(job.status,'succeeded');
+      assert.equal(job.snapshotId,target.id);
+      assert.equal(job.snapshotManifestSha256,target.manifestSha256);
+      assert.equal(job.toolchain,'kicad-cli/10.0.7');
+      assert.equal(job.nativeBinarySha256,process.env.NATIVE_KICAD_BIN_SHA256);
+      assert.equal(job.outputSha256,sha256(deterministicJson(job.files)));
+      return job;
+    };
+    for (const [label,kind] of verificationActions) {
+      const job = await runBrowserJob(label,kind,snapshot);
+      if (kind === 'drc') {
+        const rules = snapshot.manifest.find(file => file.path === boardName.replace(/pcb$/, 'dru'));
+        assert(rules,'Saved board is missing its paired DRC rules');
+        assert.equal(job.rulesSha256,rules.sha256);
+      }
+      const card = verificationCard(a,label);
+      await card.getByText('0 findings',{exact:true}).waitFor();
+      const name = kind + '.json';
+      const {bytes,artifact} = await downloadJobFile(a,card.getByRole('link',{name:'Download JSON'}),jobs,job,name,evidence);
+      const checked = recheckNative(kind,new Map([[name,bytes]]));
+      assert('findings' in checked && checked.findings === 0);
+      browserJobs.push({kind,snapshotSha256:job.snapshotManifestSha256,artifact});
+    }
+    await button(a,'Revisions & Diff').click();
+    await a.page.getByLabel('From',{exact:true}).selectOption(baseline.id);
+    await a.page.getByLabel('To',{exact:true}).selectOption(snapshot.id);
+    const deltaJob = await runBrowserJob('Compare revisions','visual_diff',baseline);
+    const {bytes,artifact} = await downloadJobFile(a,a.page.getByRole('link',{name:'Electrical delta'}),
+      jobs,deltaJob,'visual-diff.json',evidence);
+    const delta = JSON.parse(bytes.toString('utf8'));
+    assert.deepEqual(delta.snapshotA,{id:baseline.id,sha256:baseline.manifestSha256});
+    assert.deepEqual(delta.snapshotB,{id:snapshot.id,sha256:snapshot.manifestSha256});
+    assert(delta.schematic.components.modified.some((row:{before:{reference:string;value:string};after:{value:string}}) =>
+      row.before.reference === 'R51' && row.before.value === '10k' && row.after.value === '4.7k'));
+    browserJobs.push({kind:'visual_diff',snapshotSha256:deltaJob.snapshotManifestSha256,artifact});
     for (const client of clients) {
       assert.deepEqual(client.pageErrors, []);
       assert(client.sockets.some(socket => socket.rooms.some(room => room.endsWith(boardName)) && socket.outgoing > 1));
       assert(client.sockets.some(socket => socket.rooms.some(room => room.endsWith(sensorSheet)) && socket.outgoing > 1));
     }
     await a.page.screenshot({path:join(evidence,'fab-r4-review-revision-2.png')});
-    return {snapshot,annotations,edits,audit};
+    return {snapshot,annotations,edits,audit,browserJobs,baselineReportsVisible,staleReportsHidden};
   } finally {
-    await writeFile(join(evidence,'benchmark-browsers.json'),JSON.stringify({metrics,edits,clients:clients.map(collectBrowser),
-      network:harness.network},null,2) + '\n');
+    await writeFile(join(evidence,'benchmark-browsers.json'),JSON.stringify({metrics,edits,browserJobs,baselineReportsVisible,
+      staleReportsHidden,clients:clients.map(collectBrowser),network:harness.network},null,2) + '\n');
     await Promise.all(browsers.map(browser => browser.close()));
   }
 }
