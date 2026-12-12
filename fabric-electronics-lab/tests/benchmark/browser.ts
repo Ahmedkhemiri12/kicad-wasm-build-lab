@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, X509Certificate } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -58,6 +59,8 @@ function collectBrowser(client: Client) {
 }
 
 export async function makeBenchmarkBrowser() {
+  const certificate = new X509Certificate(await readFile(join(process.env.E2_TLS_DIR!, 'cert.pem')));
+  const loopbackPin = createHash('sha256').update(certificate.publicKey.export({type:'spki',format:'der'})).digest('base64');
   const network = {
     denied: [] as {owner:string;kind:string;url:string}[],
     csp: [] as {owner:string;directive:string;blocked:string}[],
@@ -82,17 +85,19 @@ export async function makeBenchmarkBrowser() {
   return {
     network,
     async launch(engine: Engine, driver: Driver, profile?: string) {
+      const pinnedChromium = engine === 'chromium' && !!profile;
       const browserOptions = {headless:false,
         env: {...process.env,LIBGL_ALWAYS_SOFTWARE:'1'},
         proxy: {server:'http://127.0.0.1:' + address.port,bypass:'127.0.0.1,localhost'},
         ...(engine === 'chromium' ? {args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader',
-          '--disable-background-networking','--disable-component-update']} : {firefoxUserPrefs:{
+          '--disable-background-networking','--disable-component-update',
+          ...(pinnedChromium ? ['--ignore-certificate-errors-spki-list=' + loopbackPin] : [])]} : {firefoxUserPrefs:{
           'webgl.force-enabled':true,'webgl.disabled':false,'datareporting.healthreport.uploadEnabled':false,
           'browser.cache.disk.enable':true,
         }}),
       };
       const browser = profile ? await engines[engine].launchPersistentContext(profile, {...browserOptions,
-        ignoreHTTPSErrors:true,serviceWorkers:'block',acceptDownloads:true,viewport:{width:1440,height:980}})
+        ignoreHTTPSErrors:!pinnedChromium,serviceWorkers:'block',acceptDownloads:true,viewport:{width:1440,height:980}})
         : await engines[engine].launch(browserOptions);
       try {
         const client = await importBrowser(browser, engine, driver.name, network.denied, network.csp, {
@@ -201,12 +206,16 @@ const original = {value:'10k',mpn:'0805W8F1002T5E',sku:'C17414'};
 const replacement = {value:'4.7k',mpn:'0805W8F4701T5E',sku:'C17673'};
 function placementStart(expression: string, kind: Target['kind']) {
   let depth = 0;
+  let head = -1;
   for (const token of expression.matchAll(/"(?:\\.|[^"\\])*"|[()]|[^\s()"]+/g)) {
     if (token[0] === '(') {
-      const index = token.index!;
-      if (depth++ === 0 && expression.slice(index + 1,index + kind.length + 2).trimEnd() === kind) return index;
+      if (depth++ === 0) head = token.index!;
     } else if (token[0] === ')') {
       depth--;
+      head = -1;
+    } else if (depth === 1 && head >= 0) {
+      if (token[0] === kind) return head;
+      head = -1;
     }
   }
   throw new Error('Native selection has no top-level ' + kind + ' expression');
@@ -272,6 +281,7 @@ export async function benchmarkCollaborate(options: {harness:Harness;service:Pro
   }
   const browsers: {close():Promise<void>}[] = [];
   const clients: Client[] = [];
+  const edits: (Awaited<ReturnType<typeof qualifyChange>> & {direction:string})[] = [];
   try {
     const launch = async (engine: Engine, actor: Driver) => {
       const {browser,client} = await harness.launch(engine,actor);
@@ -290,7 +300,7 @@ export async function benchmarkCollaborate(options: {harness:Harness;service:Pro
     }));
     const [studentPcb,tutorPcb] = await both(pcb);
     await Promise.all([checkDrive(a,true),checkDrive(b,false)]);
-    const preview = await qualifyChange(studentPcb,tutorPcb,pcb);
+    edits.push({...await qualifyChange(studentPcb,tutorPcb,pcb),direction:'Chromium → Firefox'});
     await qualifyChange(studentPcb,tutorPcb,pcb,replacement,original);
     async function annotate(targetKind: string,targetRef: string, text: string) {
       await b.page.getByLabel('Anchor type').selectOption(targetKind);
@@ -311,9 +321,9 @@ export async function benchmarkCollaborate(options: {harness:Harness;service:Pro
     await send(a,'Grant Drive',api + '/grant');
     await Promise.all([checkDrive(a,false),checkDrive(b,true)]);
     const [aPcb,bPcb] = await both(pcb);
-    const editedPcb = await qualifyChange(bPcb,aPcb,pcb);
+    edits.push({...await qualifyChange(bPcb,aPcb,pcb),direction:'Firefox → Chromium'});
     const [aSch,bSch] = await both(sch);
-    const editedSch = await qualifyChange(bSch,aSch,sch);
+    edits.push({...await qualifyChange(bSch,aSch,sch),direction:'Firefox → Chromium'});
     await send(a,'Release Drive',api + '/revoke');
     await Promise.all([checkDrive(a,true),checkDrive(b,false)]);
     const {snapshot} = await send<{snapshot:Snapshot}>(a,'Save Revision',api + '/checkpoint',201);
@@ -343,13 +353,9 @@ export async function benchmarkCollaborate(options: {harness:Harness;service:Pro
       assert(client.sockets.some(socket => socket.rooms.some(room => room.endsWith(sensorSheet)) && socket.outgoing > 1));
     }
     await a.page.screenshot({path:join(evidence,'fab-r4-review-revision-2.png')});
-    return {snapshot, annotations, edits:[
-      {...preview,direction:'Chromium → Firefox'},
-      {...editedPcb,direction:'Firefox → Chromium'},
-      {...editedSch,direction:'Firefox → Chromium'},
-    ],audit};
+    return {snapshot,annotations,edits,audit};
   } finally {
-    await writeFile(join(evidence,'benchmark-browsers.json'),JSON.stringify({metrics,clients:clients.map(collectBrowser),
+    await writeFile(join(evidence,'benchmark-browsers.json'),JSON.stringify({metrics,edits,clients:clients.map(collectBrowser),
       network:harness.network},null,2) + '\n');
     await Promise.all(browsers.map(browser => browser.close()));
   }
