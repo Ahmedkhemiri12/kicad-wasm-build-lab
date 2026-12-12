@@ -25,6 +25,10 @@ const channel = 'fabric-electronics/cross-probe/v1';
 
 type Viewport = { cx: number; cy: number; scale: number; w: number; h: number };
 type ViewportTarget = { cx: number; cy: number; hw: number; hh: number };
+type FollowReceipt = {
+  leader: string; follower: string;
+  samples: { target: ViewportTarget; source: Viewport; observed: Viewport }[];
+};
 type NativeWindow = Window & { kicadCrossProbeSend?: unknown; __e5ProbeSeen?: boolean; Module?: {
   kicadCollabGetViewport(): string | Promise<string>;
   kicadCollabFitViewport(cx: number, cy: number, hw: number, hh: number): void | Promise<void>;
@@ -89,22 +93,28 @@ async function expectViewport(frame: Frame, target: ViewportTarget) {
   });
 }
 
-async function schematicFollow(leader: Client, follower: Client, frames: [Frame, Frame], targets: ViewportTarget[]) {
-  await button(leader, 'Present').click();
-  await button(follower, 'Follow').click();
-  assert.equal(await button(leader, 'Presenting').getAttribute('aria-pressed'), 'true');
-  assert.equal(await button(follower, 'Stop following').getAttribute('aria-pressed'), 'true');
-  const samples = [];
+async function schematicFollow(receipts: FollowReceipt[], leader: Client, follower: Client, frames: [Frame, Frame], targets: ViewportTarget[]) {
+  const present = leader.page.getByTestId('present-viewport');
+  const follow = follower.page.getByTestId('follow-viewport');
+  await present.click();
+  await follow.click();
+  assert.equal(await present.getAttribute('aria-pressed'), 'true');
+  assert.equal(await follow.getAttribute('aria-pressed'), 'true');
+  const row: FollowReceipt = { leader: leader.engine, follower: follower.engine, samples: [] };
+  receipts.push(row);
   for (const target of targets) {
     await frames[0].evaluate(async ({ cx, cy, hw, hh }) => {
       await (window as NativeWindow).Module!.kicadCollabFitViewport(cx, cy, hw, hh);
     }, target);
     const [source, observed] = await Promise.all([expectViewport(frames[0], target), expectViewport(frames[1], target)]);
-    samples.push({ target, source, observed });
+    row.samples.push({ target, source, observed });
+    assert.equal(await present.getAttribute('aria-pressed'), 'true', leader.engine + ' stopped presenting during Follow');
+    assert.equal(await follow.getAttribute('aria-pressed'), 'true', follower.engine + ' stopped following during the viewport change');
   }
-  await button(follower, 'Stop following').click();
-  await button(leader, 'Presenting').click();
-  return { leader: leader.engine, follower: follower.engine, samples };
+  await follow.click();
+  assert.equal(await follow.getAttribute('aria-pressed'), 'false');
+  if (await present.getAttribute('aria-pressed') === 'true') await present.click();
+  assert.equal(await present.getAttribute('aria-pressed'), 'false');
 }
 
 test('schematic Follow and scoped two-way native cross-probe in the classroom shell', { timeout: 650_000 }, async () => {
@@ -128,7 +138,7 @@ test('schematic Follow and scoped two-way native cross-probe in the classroom sh
   const result = {
     status: 'fail', error: null as string | null, network: { denied: [] as {owner: string; kind: string; url: string}[],
       violations: [] as {owner: string; directive: string; blocked: string}[] },
-    browsers: [] as Omit<Client, 'context' | 'page'>[], follow: [] as Awaited<ReturnType<typeof schematicFollow>>[],
+    browsers: [] as Omit<Client, 'context' | 'page'>[], follow: [] as FollowReceipt[],
     crossProbe: [] as { engine: string; user: string; direction: string; ref: string; sourceUUID: string;
       recipientUUID: string; selection: string[]; receive: Awaited<ReturnType<typeof visibleNativePosition>> }[],
     rejection: [] as string[],
@@ -167,14 +177,14 @@ test('schematic Follow and scoped two-way native cross-probe in the classroom sh
     };
     const [a, b] = await Promise.all([launch(chromium, 'Student', student), launch(firefox, 'Tutor', tutor)]);
     const [sa, sb] = await Promise.all([open(a, 'Schematic'), open(b, 'Schematic')]);
-    result.follow.push(await schematicFollow(a, b, [sa, sb], [
+    await schematicFollow(result.follow, a, b, [sa, sb], [
       { cx: 990_000, cy: 690_000, hw: 420_000, hh: 330_000 },
       { cx: 1_715_000, cy: 1_108_000, hw: 360_000, hh: 240_000 },
-    ]));
-    result.follow.push(await schematicFollow(b, a, [sb, sa], [
+    ]);
+    await schematicFollow(result.follow, b, a, [sb, sa], [
       { cx: 1_300_000, cy: 840_000, hw: 390_000, hh: 260_000 },
       { cx: 860_000, cy: 605_000, hw: 340_000, hh: 230_000 },
-    ]));
+    ]);
 
     await sa.evaluate(({ channel, projectId }) => {
       const instance = new URL(location.href).searchParams.get('shellProbe');

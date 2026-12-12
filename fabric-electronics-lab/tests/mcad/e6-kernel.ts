@@ -50,7 +50,7 @@ try {
   const files = [ { path: modelPath, bytes: model.length, sha256: hashBytes(model) },
     { path, bytes: board.length, sha256: hashBytes(board) } ];
   const manifest = mcadManifestSchema.parse({ ...readGeometry(board, path, new Set(files.map(item => item.path))),
-    snapshotManifestSha256: hashBytes(JSON.stringify(files)), toolchain: 'kicad-cli/10.0.7',
+    snapshotManifestSha256: hashBytes(Buffer.from(JSON.stringify(files))), toolchain: 'kicad-cli/10.0.7',
     step: { name: 'board.step', bytes: step.length, sha256: hashBytes(step) } });
   const fixture = enclosureSchema.parse(JSON.parse(
     await readFile(new URL('../../fixtures/mcad/fab-r4-enclosure.json', import.meta.url), 'utf8')));

@@ -280,9 +280,9 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
           {peers.map(p => <span className="avatar" key={p.userId} style={{borderColor:p.color}} title={p.name}>
             {p.name.slice(0,1).toUpperCase()}</span>)}
         </div>
-        <button title="Follow collaborator viewport" onClick={() => setFollow(following ? undefined : presentPeer)}
+        <button data-testid="follow-viewport" title="Follow collaborator viewport" onClick={() => setFollow(following ? undefined : presentPeer)}
           disabled={!presentPeer && !following} aria-pressed={!!following}><ScanEye size={16}/> {following ? 'Stop following' : 'Follow'}</button>
-        <button onClick={togglePresent} aria-pressed={presenting}><Radio size={16}/> {presenting ? 'Presenting' : 'Present'}</button>
+        <button data-testid="present-viewport" onClick={togglePresent} aria-pressed={presenting}><Radio size={16}/> {presenting ? 'Presenting' : 'Present'}</button>
       </div>
       <div className="actions">
         <span className={'drive-state' + (canDrive ? ' active' : '')} data-testid="drive-state">
