@@ -30,6 +30,15 @@ export interface FixedEscape {
   at: Point;
   retryOnly?: boolean;
 }
+export interface BackTraceRepair {
+  pin: FixedConnection['from'];
+  origin: Point;
+  frontCorners: readonly Point[];
+  via: Point;
+  backCorners: readonly Point[];
+  join: Point;
+  target: readonly [Point, Point];
+}
 interface Block {
   x: number;
   y: number;
@@ -105,6 +114,7 @@ const deltas = [
 const distance = (a: PadSite, b: PadSite) => Math.hypot(a.x - b.x, a.y - b.y);
 const rounded = (value: number) => Number(value.toFixed(5));
 const point = (pad: PadSite): Point => [rounded(pad.x), rounded(pad.y)];
+const samePoint = (a: Point, b: Point) => Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-8;
 const sq = (n: number) => n * n;
 
 function pointSegment(p: Point, a: Point, b: Point) {
@@ -577,6 +587,47 @@ class Router {
     }
   }
 
+  repairOpenPin(repair: BackTraceRepair) {
+    const pad = this.findPad(repair.pin);
+    const name = repair.pin.join('.');
+    const { via, join, target } = repair;
+    const report = { pin: name, via, join };
+    if (this.result.incomplete.length !== 1 || !this.missedSites.has(pad) || pad.through)
+      return { ...report, status: 'not-applicable' } as const;
+    const origin = point(pad);
+    if (!samePoint(origin, repair.origin)) return { ...report, status: 'pad-moved' } as const;
+
+    const match = this.result.tracks.find(track => track.net === pad.net && track.layer === 'B.Cu' &&
+      (samePoint(track.a, target[0]) && samePoint(track.b, target[1]) ||
+        samePoint(track.a, target[1]) && samePoint(track.b, target[0])));
+    if (!match || pointSegment(join, match.a, match.b) > 1e-16 || samePoint(join, match.a) || samePoint(join, match.b))
+      return { ...report, status: 'target-mismatch' } as const;
+    const x = Math.round(via[0] / grid), y = Math.round(via[1] / grid);
+    const landing = this.cell(x, y, 0);
+    if (!this.contains(x, y) || !samePoint(via, this.boardPoint(landing)) ||
+        this.viaCenters[landing] || !this.canDropVia(x, y, pad.net))
+      return { ...report, status: 'via-blocked' } as const;
+
+    const fronts = [origin, ...repair.frontCorners, via];
+    const backs = [via, ...repair.backCorners, join];
+    const frontLegs = fronts.slice(1).map((b, i) => [fronts[i], b] as const);
+    const backLegs = backs.slice(1).map((b, i) => [backs[i], b] as const);
+    if (frontLegs.some(([a, b]) => !this.trackAvailable(a, b, 0, pad.net)) ||
+        backLegs.some(([a, b]) => !this.trackAvailable(a, b, 1, pad.net)))
+      return { ...report, status: 'trace-blocked' } as const;
+
+    for (const [a, b] of frontLegs) this.addTrack(a, b, 0, pad.net);
+    this.occupyVia(landing, pad.net);
+    for (const [a, b] of backLegs) this.addTrack(a, b, 1, pad.net);
+    // Keep an explicit three-way junction where the new lead meets the
+    // pre-existing trace. The rest of the selected layout remains intact.
+    this.result.tracks.splice(this.result.tracks.indexOf(match), 1,
+      { ...match, b: join }, { ...match, a: join });
+    this.result.incomplete.pop();
+    this.missedSites.delete(pad);
+    return { ...report, status: 'connected', target: [match.a, match.b], frontLegs, backLegs } as const;
+  }
+
   private contact(pad: PadSite, cell: number) {
     return this.back(cell) && !pad.through ? this.boardPoint(cell) : point(pad);
   }
@@ -660,7 +711,7 @@ class Router {
 
 export function routeBoard(width: number, height: number, pads: readonly PadSite[], keepouts: readonly Block[],
   priorityNets: readonly number[], groundPlaneNet?: number, fixedConnections: readonly FixedConnection[] = [],
-  fixedEscapes: readonly FixedEscape[] = []) {
+  fixedEscapes: readonly FixedEscape[] = [], repair?: BackTraceRepair) {
   const netSites = new Map<number, PadSite[]>();
   for (const pad of pads) {
     if (!pad.net) continue;
@@ -707,9 +758,9 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
       retryNets.has(net) ? 8 : 4, options.nearestPairs && retryNets.has(net));
     router.removeUnusedFixedEscapes();
     const { result, missedSites } = router;
-    candidates.push({ name, incomplete: result.incomplete, fixedConnections: result.fixedConnections,
+    candidates.push({ name, incomplete: [...result.incomplete], fixedConnections: result.fixedConnections,
       fixedEscapes: result.fixedEscapes });
-    return { name, result, missedSites, ordered, originalOptions: { ...options, taps: new Set(taps) } };
+    return { name, result, missedSites, ordered, originalOptions: { ...options, taps: new Set(taps) }, router };
   };
   let best = attempt('baseline', nets);
   let latest = best;
@@ -774,5 +825,6 @@ export function routeBoard(width: number, height: number, pads: readonly PadSite
       { ...unguided.originalOptions, guides: true, fixedEscapes: 'all' });
     if (guided.result.incomplete.length < best.result.incomplete.length) best = guided;
   }
-  return { ...best.result, selectedCandidate: best.name, candidates };
+  const repairReceipt = repair && best.router.repairOpenPin(repair);
+  return { ...best.result, selectedCandidate: best.name, candidates, repair: repairReceipt };
 }
