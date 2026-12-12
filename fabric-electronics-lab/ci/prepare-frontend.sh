@@ -37,7 +37,10 @@ unset VITE_APP_URL VITE_PRODUCT_URL VITE_ERRORS_DSN VITE_PLAUSIBLE_SRC
 export VITE_API_BASE_URL="$origin" VITE_BACKEND=reference
 export VITE_GIT_SHA=ad61129194b6ab81250d13692797ca4657729373
 export VITE_PROJECT_SOURCE=remote VITE_DOC_SOURCE=api VITE_LIBS_SOURCE=remote VITE_MODELS_SOURCE=off
-asset_manifest_digest=$(sha256sum "$E2E4_EVIDENCE/corresponding-source/editor-artifacts.json" | cut -d' ' -f1)
+csp_editor="$E2_PROFILE_DIR/csp-editor"
+node fabric-electronics-lab/ci/prepare-csp-sidecar.mjs "$EDITOR_DIR" "$csp_editor" "$E2E4_EVIDENCE"
+echo "E2_CSP_EDITOR_DIR=$csp_editor" >> "$GITHUB_ENV"
+asset_manifest_digest=$(sha256sum "$E2E4_EVIDENCE/csp-editor-artifacts.json" | cut -d' ' -f1)
 export VITE_WASM_ROOT="/wasm/$asset_manifest_digest" VITE_YJS_PROVIDER=none
 echo "E2_WASM_ASSET_ROOT=$VITE_WASM_ROOT" >> "$GITHUB_ENV"
 export VITE_REPO_URL="$origin/help/source" VITE_DOCS_URL="$origin/help" VITE_LANDING_URL="$origin/help/about"

@@ -39,7 +39,7 @@ try {
     const d = sha256(checkpoint.projectId + '/' + file);
     return [d.slice(0, 8), d.slice(8, 12), '4' + d.slice(13, 16), '8' + d.slice(17, 20), d.slice(20, 32)].join('-');
   };
-  host = await makeStaticHost({ dist: path.join(env.SOURCE_DIR, 'web/standalone/dist'), editorDir: env.EDITOR_DIR,
+  host = await makeStaticHost({ dist: path.join(env.SOURCE_DIR, 'web/standalone/dist'), editorDir: env.E2_CSP_EDITOR_DIR,
     compressedDir: path.join(env.E2_PROFILE_DIR, 'restored-compressed'), tlsDir: env.E2_TLS_DIR, wasmRoot: env.E2_WASM_ASSET_ROOT,
     async route(req, res, url) {
       if (!url.pathname.startsWith('/api/')) return false;

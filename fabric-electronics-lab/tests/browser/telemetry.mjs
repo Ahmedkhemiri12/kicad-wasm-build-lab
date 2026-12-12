@@ -319,7 +319,7 @@ let host;
 let sync;
 try {
   host = await makeStaticHost({
-    dist: path.join(env.SOURCE_DIR, 'web/standalone/dist'), editorDir: env.EDITOR_DIR,
+    dist: path.join(env.SOURCE_DIR, 'web/standalone/dist'), editorDir: env.E2_CSP_EDITOR_DIR,
     compressedDir: path.join(profile, 'compressed'), tlsDir: env.E2_TLS_DIR, route, wasmRoot: env.E2_WASM_ASSET_ROOT, allowSocket: true,
   });
   output.headers = host.headers;
