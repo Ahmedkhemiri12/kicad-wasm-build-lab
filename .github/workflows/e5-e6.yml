@@ -144,7 +144,7 @@ jobs:
         run: bash fabric-electronics-lab/ci/run-e5-e6.sh
 
       - name: Type-check integrated electronics lab
-        if: always() && matrix.profile == 'shell-fixes'
+        if: always() && (matrix.profile == 'shell-fixes' || matrix.profile == 'benchmark')
         run: npm --prefix fabric-electronics-lab run typecheck 2>&1 | tee "$E5_E6_EVIDENCE/typescript.log"
 
       - name: Hash and verify engineering receipts

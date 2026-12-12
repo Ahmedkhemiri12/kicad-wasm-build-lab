@@ -108,7 +108,7 @@ export async function importBrowser(browser: Browser, engine: string, name: stri
     report('HTTP', destination.href);
     await route.abort('blockedbyclient');
   });
-  await context.routeWebSocket('**/*', route => {
+  if (!preserveHttpCache) await context.routeWebSocket('**/*', route => {
     if (route.url() === socketUrl) { route.connectToServer(); return; }
     report('WebSocket route', route.url());
     route.close();

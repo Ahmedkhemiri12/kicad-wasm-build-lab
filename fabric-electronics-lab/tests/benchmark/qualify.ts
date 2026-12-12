@@ -142,6 +142,12 @@ try {
     const browser = await run('real-board browser telemetry and review cycle', () => benchmarkCollaborate({
       harness:browsers!,service:control.service,project,baseline,actors:[student,tutor],evidence,metrics}));
     results.network = browsers.network;
+    await run('four isolated PCB measurements and warm WASM cache', async () => {
+      assert.equal(metrics.length,4,'Both engines must complete each measurement');
+      for (const row of metrics) assert(row.coldWasmTransfer > 0 && row.warmWasmTransfer < row.coldWasmTransfer,
+        'Warm cache was not observed for ' + JSON.stringify({engine:row.engine,scenario:row.scenario,
+          cold:row.coldWasmTransfer,warm:row.warmWasmTransfer}));
+    });
     await run('strict browser network and CSP', async () => {
       assert.deepEqual(browsers!.network.denied,[]);
       assert.deepEqual(browsers!.network.csp,[]);
