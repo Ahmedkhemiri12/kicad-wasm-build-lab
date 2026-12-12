@@ -30,6 +30,11 @@ if [[ $E2E4_PROFILE == shell ]]; then
 fi
 git -C "$SOURCE_DIR" diff --check
 git -C "$SOURCE_DIR" diff -- web/standalone > "$E2E4_EVIDENCE/standalone-overlay.patch"
+if [[ $E2E4_PROFILE == shell ]]; then
+  git -C "$SOURCE_DIR" rev-parse HEAD > "$E2E4_EVIDENCE/shell-editor-overlay-upstream.txt"
+  git -C "$SOURCE_DIR" diff -- web/standalone/src/components/WasmTool.tsx > "$E2E4_EVIDENCE/shell-editor-overlay.patch"
+  (cd "$E2E4_EVIDENCE" && sha256sum shell-editor-overlay.patch > shell-editor-overlay.sha256)
+fi
 
 bootstrap="$RUNNER_TEMP/e2e4-pnpm"
 npm install --prefix "$bootstrap" --no-audit --no-fund --save-exact pnpm@10.33.0

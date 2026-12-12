@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { mcadManifestSchema } from '../../src/worker/geometry-contract.ts';
+import { mcadManifestSchema } from '../../src/worker/geometry-contract.js';
 
 const directory = process.env.E4S_EVIDENCE;
 assert(directory);

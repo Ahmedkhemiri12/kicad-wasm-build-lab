@@ -7,13 +7,19 @@ file = Path(sys.argv[1]) / "web/standalone/src/components/WasmTool.tsx"
 source = file.read_text(encoding="utf-8")
 clear = '      if (!awareness) {\n        setPeers([]);\n'
 expose = '      (win as { __pcbjamPresence?: typeof presence }).__pcbjamPresence = presence;\n'
-for anchor in [clear, expose]:
+cross_app = '          (tool === "pcbnew" || tool === "eeschema" || tool === "pl_editor") &&\n          !collabOptOut &&'
+comments = '          (tool === "pcbnew" || tool === "eeschema") && !collabOptOut'
+for anchor in [clear, expose, cross_app, comments]:
     if source.count(anchor) != 1:
         raise RuntimeError(f"Unexpected pinned editor context at {anchor!r}")
 source = source.replace(clear, '''      if (!awareness) {
         Reflect.deleteProperty(win, "__electronicsShell");
         setPeers([]);
 ''')
+source = source.replace(cross_app, cross_app.replace(
+    '!collabOptOut', 'import.meta.env.VITE_ELECTRONICS_SHELL !== "1" && !collabOptOut'))
+source = source.replace(comments, comments.replace(
+    '!collabOptOut', 'import.meta.env.VITE_ELECTRONICS_SHELL !== "1" && !collabOptOut'))
 source = source.replace(expose, expose + '''      if (import.meta.env.VITE_ELECTRONICS_SHELL === "1") {
         Object.assign(win, {
           __electronicsShell: {

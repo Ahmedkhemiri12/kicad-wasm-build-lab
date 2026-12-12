@@ -8,6 +8,7 @@ import { createControlPlane, HttpError, JwtAuthority, migrate, readJson, require
 import { attachGateway, migrateClassroom } from '../gateway/index.ts';
 import { loadPinnedCodec } from '../gateway/native-codec.ts';
 import { VerificationWorker } from '../worker/worker.ts';
+import { spiceAnalysisSchema } from '../worker/spice.ts';
 import { makeStaticHost, json, origin, sha256 } from '../web/static-host.mjs';
 
 const cookieName = '__Host-electronics-session';
@@ -18,7 +19,7 @@ const revisionsPath = /^\/api\/v1\/projects\/([a-f0-9-]+)\/revisions$/;
 const nativePath = /^\/api\/v1\/projects\/([a-f0-9-]+)\/native\/([a-f0-9-]+)$/;
 const projectPath = /^\/api\/scopes\/default\/projects(?:\/([a-f0-9-]+)(\/.*)?)?$/;
 const submit = z.object({ kind: z.enum(['erc','drc','mfg_pack','mcad_package','visual_diff','spice']),
-  snapshot_id: uuid, snapshot_b_id: uuid.optional() }).strict();
+  snapshot_id: uuid, snapshot_b_id: uuid.optional(), spice_analysis: spiceAnalysisSchema.optional() }).strict();
 const fileTypes = new Map([
   ['.png', 'image/png'], ['.json','application/json; charset=utf-8'], ['.csv','text/csv; charset=utf-8'],
   ['.zip','application/zip'], ['.step','application/step'],
@@ -129,13 +130,14 @@ export async function makeShellService({ pool, store, jwtSecret, upstreamDir, sc
           if (!['owner','editor','tutor'].includes(access.role)) throw new HttpError(403, 'role_forbidden');
           const input = unpack(submit, await readJson(req, 4096));
           if ((input.kind === 'visual_diff') !== !!input.snapshot_b_id) throw new HttpError(400, 'invalid_diff_pair');
+          if (input.kind !== 'spice' && input.spice_analysis) throw new HttpError(400, 'invalid_spice_analysis');
           await service.getSnapshot(projectId, input.snapshot_id);
           if (input.snapshot_b_id) await service.getSnapshot(projectId, input.snapshot_b_id);
           if (verifying) throw new HttpError(409, 'worker_busy');
           verifying = true;
           try {
             const result = await worker.run({ kind: input.kind, requestedBy: principal.userId,
-              snapshotId: input.snapshot_id, snapshotBId: input.snapshot_b_id });
+              snapshotId: input.snapshot_id, snapshotBId: input.snapshot_b_id, spiceAnalysis: input.spice_analysis });
             json(res, 201, { job: result });
           } finally {
             verifying = false;
