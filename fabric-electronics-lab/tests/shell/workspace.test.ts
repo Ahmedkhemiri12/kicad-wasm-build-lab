@@ -408,12 +408,16 @@ test('shell authenticates a cross-browser classroom, saves revisions, and qualif
     await action(b.page, button(b, 'Request Drive'), classroom + '/request');
     await action(a.page, button(a, 'Grant Drive'), classroom + '/grant');
     await Promise.all([expectDrive(a, false), expectDrive(b, true)]);
+    [pcbA, pcbB] = await open('PCB');
+    await Promise.all([at(pcbA, 'PCB', p1), at(pcbB, 'PCB', p1)]);
     result.edits.push({ author: b.name, observer: a.name, ...await nativeMove(pcbB, pcbA, 'PCB', p2) });
     [schA, schB] = await open('Schematic');
     await Promise.all([at(schA, 'Schematic', s1), at(schB, 'Schematic', s1)]);
     result.edits.push({ author: b.name, observer: a.name, ...await nativeMove(schB, schA, 'Schematic', s2) });
     await action(a.page, button(a, 'Release Drive'), classroom + '/revoke');
     await Promise.all([expectDrive(a, true), expectDrive(b, false)]);
+    [schA, schB] = await open('Schematic');
+    await Promise.all([at(schA, 'Schematic', s2), at(schB, 'Schematic', s2)]);
     const { snapshot: rev2 } = await action<{ snapshot: Snapshot }>(a.page, button(a, 'Save Revision'), classroom + '/checkpoint', 201);
     await verifySnapshot(rev2, rev1, s2, p2);
     await a.page.getByText('Revision 2 saved', { exact: true }).waitFor();

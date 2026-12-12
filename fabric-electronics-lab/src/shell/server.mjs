@@ -6,6 +6,7 @@ import { catalogBomArguments, auditCatalogBom } from '../catalog/bom.ts';
 import { annotationHandler, migrateReviews } from '../reviews/index.ts';
 import { createControlPlane, HttpError, JwtAuthority, migrate, readJson, requireProject, sendError } from '../control/index.ts';
 import { attachGateway, migrateClassroom } from '../gateway/index.ts';
+import { projectCanDrive } from '../gateway/classroom.ts';
 import { loadPinnedCodec } from '../gateway/native-codec.ts';
 import { VerificationWorker } from '../worker/worker.ts';
 import { spiceAnalysisSchema } from '../worker/spice.ts';
@@ -209,7 +210,8 @@ export async function makeShellService({ pool, store, jwtSecret, upstreamDir, sc
       const legacy = projectPath.exec(url.pathname);
       if (legacy?.[1]) {
         const id = unpack(uuid, legacy[1]);
-        const {project, role} = await requireProject(pool, principal, id);
+        const access = await requireProject(pool, principal, id);
+        const {project, role} = access;
         const snapshot = await service.getHead(id);
         if (!snapshot) throw new HttpError(404, 'snapshot_not_found');
         const legacyProject = { id, scopeId: project.tenantId, scope: 'default', slug: id, name: project.name,
@@ -222,7 +224,7 @@ export async function makeShellService({ pool, store, jwtSecret, upstreamDir, sc
             createdAt: legacyProject.createdAt, updatedAt: legacyProject.updatedAt };
         });
         if (!legacy[2]) json(res, 200, { project: legacyProject, files,
-          access: ['owner','editor','tutor'].includes(role) ? 'write' : role === 'commenter' ? 'comment' : 'read' });
+          access: await projectCanDrive(pool, principal, access) ? 'write' : role === 'viewer' ? 'read' : 'comment' });
         else if (legacy[2] === '/files') json(res, 200, files);
         else if (legacy[2] === '/fonts') json(res, 200, []);
         else if (legacy[2].startsWith('/files/')) {

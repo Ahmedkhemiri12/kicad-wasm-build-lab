@@ -250,6 +250,11 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
     if (frame.current) frame.current.inert = !canDrive;
   }, [canDrive, editorUrl]);
 
+  useEffect(() => {
+    setPresenting(false);
+    setFollowing(undefined);
+  }, [canDrive]);
+
   return <div className="workspace">
     <header className="top">
       <Brand/>
@@ -296,7 +301,8 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
     <div className={'content' + (drawer ? ' has-drawer' : '')}>
       <main className="work-area">
         {editorUrl && <div className="editor" hidden={pane !== 'Schematic' && pane !== 'PCB'}>
-          <iframe allow="cross-origin-isolated" ref={frame} title={tool + ' native editor'} src={editorUrl}/>
+          <iframe key={canDrive ? 'driver' : 'observer'} allow="cross-origin-isolated"
+            ref={frame} title={tool + ' native editor'} src={editorUrl}/>
         </div>}
 
         {pane === 'BOM & Parts' && <section className="panel parts">

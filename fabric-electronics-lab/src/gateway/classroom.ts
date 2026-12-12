@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import * as Y from 'yjs';
 import {
   appendAudit, identity, requireProject, withProjectLock,
-  type JwtAuthority, type createControlPlane,
+  type JwtAuthority, type Queryable, type createControlPlane,
 } from '../control/index.js';
 import type { ClassroomCodec } from './codec.js';
 
@@ -52,11 +52,16 @@ function canDrive(principal: Principal, access: Access, drive: Drive) {
   return (access.role === 'owner' || access.role === 'editor') && drive.studentId === principal.userId;
 }
 
-async function currentDrive(tx: PoolClient, projectId: string, createdBy: string): Promise<Drive> {
+async function currentDrive(tx: Queryable, projectId: string, createdBy: string): Promise<Drive> {
   const response = await tx.query<Drive>(
     'SELECT ' + driveColumns + ' FROM classroom_drives WHERE project_id = $1', [projectId],
   );
   return response.rows[0] ?? { studentId: createdBy, pendingTutorId: null, activeTutorId: null, epoch: '0' };
+}
+
+export async function projectCanDrive(db: Queryable, principal: Principal, access: Access): Promise<boolean> {
+  const drive = await currentDrive(db, access.project.id, access.project.createdBy);
+  return canDrive(principal, access, drive);
 }
 
 async function saveDrive(tx: PoolClient, projectId: string, drive: Drive) {

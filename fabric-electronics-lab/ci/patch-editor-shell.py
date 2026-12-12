@@ -9,7 +9,9 @@ clear = '      if (!awareness) {\n        setPeers([]);\n'
 expose = '      (win as { __pcbjamPresence?: typeof presence }).__pcbjamPresence = presence;\n'
 cross_app = '          (tool === "pcbnew" || tool === "eeschema" || tool === "pl_editor") &&\n          !collabOptOut &&'
 comments = '          (tool === "pcbnew" || tool === "eeschema") && !collabOptOut'
-for anchor in [clear, expose, cross_app, comments]:
+local_comments = '    const startComments = (doc: import("yjs").Doc | undefined, docPath: string) => {\n'
+sidecar_rooms = '        if (!readOnly && !collabOptOut && yjsProviderConfig().kind !== "none") {'
+for anchor in [clear, expose, cross_app, comments, local_comments, sidecar_rooms]:
     if source.count(anchor) != 1:
         raise RuntimeError(f"Unexpected pinned editor context at {anchor!r}")
 source = source.replace(clear, '''      if (!awareness) {
@@ -20,6 +22,10 @@ source = source.replace(cross_app, cross_app.replace(
     '!collabOptOut', 'import.meta.env.VITE_ELECTRONICS_SHELL !== "1" && !collabOptOut'))
 source = source.replace(comments, comments.replace(
     '!collabOptOut', 'import.meta.env.VITE_ELECTRONICS_SHELL !== "1" && !collabOptOut'))
+source = source.replace(local_comments, local_comments +
+    '      if (import.meta.env.VITE_ELECTRONICS_SHELL === "1") return;\n')
+source = source.replace(sidecar_rooms, sidecar_rooms.replace(
+    '!readOnly', 'import.meta.env.VITE_ELECTRONICS_SHELL !== "1" && !readOnly'))
 source = source.replace(expose, expose + '''      if (import.meta.env.VITE_ELECTRONICS_SHELL === "1") {
         Object.assign(win, {
           __electronicsShell: {
