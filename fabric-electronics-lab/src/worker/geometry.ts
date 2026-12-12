@@ -190,6 +190,13 @@ function modelPath(model: string, boardPath: string): string | null {
   return path.join(path.dirname(boardPath), prefix ? model.slice(prefix.length) : model);
 }
 
+export function fabricationLayers(boardBytes: Buffer): string[] {
+  const board = parseBoard(boardBytes.toString('utf8'));
+  const all = field(board, 'layers').filter((layer): layer is Node[] => Array.isArray(layer));
+  const inner = all.map(layer => asText(layer[1])).filter(name => /^In[1-9][0-9]*.Cu$/.test(name));
+  return ['F.Cu', ...inner, 'B.Cu', 'F.Paste', 'B.Paste', 'F.SilkS', 'B.SilkS', 'F.Mask', 'B.Mask', 'Edge.Cuts'];
+}
+
 export function readGeometry(boardBytes: Buffer, boardPath: string, paths: ReadonlySet<string>) {
   const board = parseBoard(boardBytes.toString('utf8'));
   const thicknessMm = number(field(field(board, 'general'), 'thickness')[1]);
@@ -221,7 +228,8 @@ export function readGeometry(boardBytes: Buffer, boardPath: string, paths: Reado
     outlineCurveApproximation: 'arcs and circles at <=5 degree increments, Beziers at 72 uniform intervals',
     mountingHoles: footprints.flatMap(getMountingHoles),
     origin: { method: 'explicit-board-coordinate', boardXY: [0, 0],
-      stepXAxis: 'board-positive-x', stepYAxis: 'board-negative-y', stepZAxis: 'board-top' },
+      stepXAxis: 'board-positive-x', stepYAxis: 'board-negative-y', stepZAxis: 'toward-board-top',
+      stepZZero: 'bottom-board-body-face' },
     missing3DModels: models.filter(model => model.diagnostic !== 'available-in-snapshot'),
   };
 }

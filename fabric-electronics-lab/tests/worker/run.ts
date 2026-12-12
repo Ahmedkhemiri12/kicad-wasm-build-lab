@@ -12,7 +12,7 @@ import { FileObjectStore, migrate, ProjectService, withProjectLock } from '../..
 import type { Principal } from '../../src/control/index.js';
 import { hashBytes } from '../../src/worker/formats.js';
 import { makeWorkspace, memoryBytes, NativeSandbox, removeWorkspace } from '../../src/worker/sandbox.js';
-import { kinds, toolchain, VerificationWorker } from '../../src/worker/worker.js';
+import { kinds, snapshotToolchain, toolchain, VerificationWorker } from '../../src/worker/worker.js';
 import type { JobKind } from '../../src/worker/worker.js';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true', 'Gate E4 qualification is CI-only');
@@ -63,6 +63,7 @@ async function checkNativeSandbox() {
     assert.equal(accepted, 0);
     assert.equal(timeoutProbe.signal, 'SIGKILL');
     assert.match(timeoutProbe.error ?? '', /ETIMEDOUT/);
+    return result as { uid: number; memory: [number, number]; interfaces: string[] };
   } finally {
     if (listener.listening) await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
     await removeWorkspace(workspace);
@@ -115,6 +116,7 @@ async function assertJobContents(kind: JobKind, files: Map<string, Buffer>) {
         { reference: 'H1', centerMm: [37, 37], plated: false, drillMm: [3.2, 3.2], shape: 'round' },
       ]);
       assert.deepEqual(manifest.origin.boardXY, [0, 0]);
+      assert.equal(manifest.origin.stepZZero, 'bottom-board-body-face');
       assert.equal(manifest.missing3DModels[0].reference, 'H1');
       assert.equal(manifest.missing3DModels[0].diagnostic, 'model-root-unavailable');
       assert.match(manifest.missing3DModels[0].model, /MountingHole_3\.2mm_M3\.step$/);
@@ -129,15 +131,55 @@ const qualification: Record<string, unknown> = {
   nativeBinarySha256: appBinarySha256,
   toolchain,
 };
+const resultRows: { kind: string; firstJob: string; secondJob: string; outputSha256: string;
+  files: { name: string; bytes: number; sha256: string }[]; sourceTimestampNormalized: boolean }[] = [];
+let controls: { uid: number; memory: [number, number]; interfaces: string[] } | undefined;
+
+async function writeMarkdown() {
+  const quote = (value: string) => String.fromCharCode(96) + value + String.fromCharCode(96);
+  const lines = [
+    '# Gate E4 Core — Headless verification worker',
+    '',
+    '**' + qualification.status + '**',
+    '',
+    'The worker takes immutable project snapshots from PostgreSQL, verifies each input object against its SHA-256 manifest, and persists hashed job receipts and artifacts. The CI snapshot fixture uses the local content-addressed store adapter.',
+    '',
+    'Signed native CLI binary SHA-256 ' + quote(appBinarySha256 ?? '') + '. [Signature](native-reference/signature-verification.txt) · [Snapshot](snapshot.json) · [Raw test result](qualification-result.json)',
+  ];
+  if (controls) {
+    lines.push('', 'The sandbox ran with UID ' + controls.uid + ' and interfaces ' + controls.interfaces.join(', ') +
+      '. The native process address-space limit was ' + controls.memory[0] + ' bytes. A test connection to the runner listener failed, and the timeout probe was killed. [Sandbox probe](native-sandbox.json)');
+  }
+  if (resultRows.length) {
+    lines.push('', '| Job | Output SHA-256 repeated across two invocations | Artifacts |', '| --- | --- | --- |');
+    for (const row of resultRows) {
+      lines.push('| ' + row.kind + ' | ' + quote(row.outputSha256) + ' | ' +
+        row.files.length + ' files, ' + row.files.reduce((sum, file) => sum + file.bytes, 0) + ' bytes |');
+    }
+    lines.push('', 'Raw CLI receipts retain execution diagnostics and native file hashes. The output comparison fixes known native creation timestamps and ZIP entry dates. The canonical output retains geometry, design rules, coordinates, and findings.');
+  }
+  if (qualification.status === 'PASS') {
+    lines.push('', 'The fixture exercised a named custom DRC rule, native copper and outline Gerbers, an NPTH drill export, BOM and CPL CSVs in the fabrication ZIP, and a STEP solid model with a ' + quote('fabric-ecad-mcad/v1') +
+      ' companion manifest. The manifest captured the fixture dimensions, polygon, H1 mounting hole, coordinate origin, and the unavailable model diagnostic. CI also verified the eight successful job rows and the hashed failure row for a ruleset outside the snapshot.');
+  }
+  if (typeof qualification.error === 'string') {
+    lines.push('', 'The supporting receipt records the first failed assertion.', '', '> ' + qualification.error.split('
+')[0]);
+  }
+  lines.push('', '[KiCad 10 CLI reference](https://docs.kicad.org/10.0/en/cli/cli.html) · [Ubuntu Bubblewrap reference](https://manpages.ubuntu.com/manpages/jammy/man1/bwrap.1.html)', '');
+  await writeFile(join(evidence, '04_headless_worker.md'), lines.join('
+'));
+}
+
 try {
-  await checkNativeSandbox();
+  controls = await checkNativeSandbox();
   qualification.sandboxAssertionsPassed = true;
   await admin.query('CREATE SCHEMA ' + schema);
   createdSchema = true;
   pool = new Pool({ connectionString: databaseUrl, options: '-c search_path=' + schema + ',public' });
   await migrate(pool);
   await pool.query(await readFile(new URL('../../src/worker/verification-jobs.sql', import.meta.url), 'utf8'));
-  const service = new ProjectService(pool, store, toolchain);
+  const service = new ProjectService(pool, store, snapshotToolchain);
   const owner: Principal = { tenantId: 'ci-electronics-worker', userId: 'ci-e4-owner',
     jti: randomUUID(), issuer: 'ci-fixture', expiresAt: Math.floor(Date.now() / 1000) + 3600 };
   const project = await service.createProject(owner, 'Gate E4 fixture', 'private');
@@ -148,13 +190,15 @@ try {
   const snapshot = await withProjectLock(pool, project.id, db => service.createSnapshot(db, project.id,
     owner.userId, { parentId: null, files: inputs }));
   await json('snapshot.json', snapshot);
+  assert.equal(snapshot.toolchainId, 'kicad-native-10.0.7');
   qualification.snapshotManifestSha256 = snapshot.manifestSha256;
+  qualification.snapshotToolchainId = snapshot.toolchainId;
   const worker = await VerificationWorker.create({
     db: pool, store, getSnapshot: id => service.getSnapshot(project.id, id),
     appRun, appBinarySha256,
   });
 
-  const completed: Record<string, unknown>[] = [];
+  const completed = resultRows;
   for (const kind of kinds) {
     const input = { snapshotId: snapshot.id, requestedBy: owner.userId, kind,
       ...(kind === 'drc' ? { rulesPath: 'lab-rules.kicad_dru' } : {}) };
@@ -225,6 +269,7 @@ try {
   throw error;
 } finally {
   await json('qualification-result.json', qualification);
+  await writeMarkdown();
   console.log('E4_RESULT ' + JSON.stringify(qualification));
   if (pool) await pool.end();
   if (createdSchema) await admin.query('DROP SCHEMA ' + schema + ' CASCADE');

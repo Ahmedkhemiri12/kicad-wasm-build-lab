@@ -4,11 +4,12 @@ import { lstat, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/prom
 import { dirname, join } from 'node:path';
 import type { Pool } from 'pg';
 import { canonicalFabricationFile, canonicalNativeReport, canonicalStep, deterministicJson, deterministicZip, hashBytes } from './formats.js';
-import { readGeometry } from './geometry.js';
+import { fabricationLayers, readGeometry } from './geometry.js';
 import { defaultTimeoutMs, makeWorkspace, maxOutputBytes, memoryBytes, NativeSandbox, removeWorkspace } from './sandbox.js';
 import type { CommandReceipt, Workspace } from './sandbox.js';
 
 export const toolchain = 'kicad-cli/10.0.7';
+export const snapshotToolchain = 'kicad-native-10.0.7';
 export const kinds = ['erc', 'drc', 'mfg_pack', 'mcad_package'] as const;
 export type JobKind = typeof kinds[number];
 
@@ -22,7 +23,7 @@ type Artifact = { name: string; bytes: number; sha256: string };
 const hashPattern = /^[0-9a-f]{64}$/;
 const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const maxInputBytes = 64 * 1024 ** 2;
-const maxInputFiles = 128;
+const maxInputFiles = 256;
 const maxOutputFiles = 128;
 
 function safePath(value: string) {
@@ -132,7 +133,7 @@ export class VerificationWorker {
     const snapshot = await this.options.getSnapshot(input.snapshotId);
     if (!snapshot || snapshot.id !== input.snapshotId)
       throw new Error('Expected the immutable requested snapshot');
-    if (!['kicad-10.0.7', 'kicad-cli-10.0.7', toolchain, '10.0.7'].includes(snapshot.toolchainId))
+    if (![snapshotToolchain, toolchain].includes(snapshot.toolchainId))
       throw new Error('This worker requires a KiCad 10.0.7 snapshot');
 
     const workspace = await makeWorkspace();
@@ -205,7 +206,8 @@ export class VerificationWorker {
           break;
         }
         case 'mfg_pack': {
-          run(['pcb', 'export', 'gerbers', '--layers', 'F.Cu,B.Cu,F.Paste,B.Paste,F.SilkS,B.SilkS,F.Mask,B.Mask,Edge.Cuts',
+          const layers = fabricationLayers(await readFile(join(workspace.input, board!)));
+          run(['pcb', 'export', 'gerbers', '--no-protel-ext', '--layers', layers.join(','),
             '-o', '/output/', relativeInput(board!)]);
           run(['pcb', 'export', 'drill', '--format', 'excellon', '--drill-origin', 'absolute',
             '--excellon-units', 'mm', '--excellon-separate-th', '-o', '/output/', relativeInput(board!)]);

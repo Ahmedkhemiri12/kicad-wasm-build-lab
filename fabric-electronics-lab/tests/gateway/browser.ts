@@ -70,7 +70,9 @@ export function installBrowser(codec: BrowserCodec) {
     },
     move(room: string, id: string, dx: number) {
       const { doc } = get(room);
-      const native = codec.yToDoc(doc);
+      // The pinned codec exposes atomic slot arrays by reference. Change an
+      // independent view so its differ sees the edit and emits a Yjs update.
+      const native = structuredClone(codec.yToDoc(doc));
       const item = native.items[id]!;
       const slots = endpointSlots(native, id);
       for (const slot of slots) {
@@ -78,8 +80,19 @@ export function installBrowser(codec: BrowserCodec) {
         if (!x || !('atom' in x)) throw new Error('Invalid KiCad x-coordinate');
         x.atom = String(Number(x.atom) + dx);
       }
-      codec.applyDeltaToY(doc, { added: [], updated: [{ ...item, uuid: id }], removed: [] });
-      return itemPosition(codec.yToDoc(doc), id);
+      let updates = 0;
+      const observe = () => { updates++; };
+      doc.on('update', observe);
+      try {
+        codec.applyDeltaToY(doc, { added: [], updated: [{ ...item, uuid: id }], removed: [] });
+      } finally {
+        doc.off('update', observe);
+      }
+      if (updates !== 1) throw new Error('Expected exactly one native Yjs edit update, observed ' + updates);
+      const result = itemPosition(codec.yToDoc(doc), id);
+      const target = itemPosition(native, id);
+      if (result.some((value, index) => value !== target[index])) throw new Error('Native local edit missed its target');
+      return result;
     },
     syncAgain(room: string) {
       get(room).provider.forceSync();

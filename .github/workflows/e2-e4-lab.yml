@@ -93,6 +93,12 @@ jobs:
           NATIVE_KICAD_APP_RUN: ${{ steps.native.outputs.apprun }}
         run: bash fabric-electronics-lab/ci/run-profile.sh
 
+      - name: Type-check the integrated TypeScript lab
+        if: always() && matrix.profile == 'E3'
+        run: |
+          cd fabric-electronics-lab
+          npm run typecheck | tee "$E2E4_EVIDENCE/typescript.log"
+
       - name: Hash qualification receipts
         if: always()
         run: |

@@ -256,13 +256,22 @@ test('signed classroom sessions, persisted native Yjs and exclusive drive', { ti
     }
 
     async function peerPosition(path: string, id: string, expected: [number, number], browsers: Page[]) {
-      for (const page of browsers) {
-        await until('Native edit failed to converge in ' + path, async () => {
-          const actual = await frame(page, path, id);
-          return actual && actual[0] === expected[0] && actual[1] === expected[1] ? actual : undefined;
-        });
+      try {
+        for (const page of browsers) {
+          await until('Native edit failed to converge in ' + path, async () => {
+            const actual = await frame(page, path, id);
+            return actual && actual[0] === expected[0] && actual[1] === expected[1] ? actual : undefined;
+          });
+        }
+        assert.deepEqual(await docs(path, id), expected, 'PostgreSQL Y.Doc differs from peers');
+      } catch (error) {
+        const observed = await Promise.all(browsers.map(async page => ({
+          state: await frame(page, path, id), status: await status(page, path),
+        })));
+        throw new Error('Convergence failed in ' + path + ' with ' + JSON.stringify({
+          expected, observed, durableState: await docs(path, id),
+        }), { cause: error });
       }
-      assert.deepEqual(await docs(path, id), expected, 'PostgreSQL Y.Doc differs from peers');
     }
 
     const expected = new Map<string, [number, number]>();

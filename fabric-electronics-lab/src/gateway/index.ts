@@ -19,7 +19,7 @@ type Session = {
 };
 type Settings = Parameters<typeof createClassroom>[0];
 
-export function attachGateway(httpServer: Server, { origin, ...settings }: Settings & { origin: string }) {
+export function attachGateway(httpServer: Pick<Server, "on" | "off">, { origin, ...settings }: Settings & { origin: string }) {
   const validOrigin = new URL(origin).origin;
   const classroom = createClassroom(settings);
   const clients = new Map<WebSocket, Session>();
