@@ -330,10 +330,10 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
         {pane === 'Revisions & Diff' && <section className="panel">
           <header className="panel-title"><div><h1>Revisions & Diff</h1><p>Compare saved schematic and PCB changes.</p></div></header>
           <div className="tools">
-            <label>From<select value={from} onChange={event => setFrom(event.target.value)}>
+            <label>From<select aria-label="From" value={from} onChange={event => setFrom(event.target.value)}>
               <option value="">Select revision</option>{revisions.map(item => <option key={item.id} value={item.id}>{revision(item.generation)}</option>)}
             </select></label>
-            <label>To<select value={to} onChange={event => setTo(event.target.value)}>
+            <label>To<select aria-label="To" value={to} onChange={event => setTo(event.target.value)}>
               <option value="">Select revision</option>{revisions.map(item => <option key={item.id} value={item.id}>{revision(item.generation)}</option>)}
             </select></label>
             <button className="primary" disabled={!from || !to || from === to || !!busy} onClick={() => runCheck('visual_diff')}><GitCompare size={16}/> Compare revisions</button>
