@@ -6,11 +6,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const A = 'ci-alice';
 const B = 'ci-bob';
+const netName = '/TEST_SYNC';
+const netTerminals = ['R1:1', 'R2:1'];
 const fixtureCases = [
   { kind: 'pcb', file: 'gate-c.kicad_pcb', id: 'c1111111-1111-4111-8111-111111111111',
-    start: '50800000,50800000', steps: [1000000, 750000] },
+    start: '50800000,50800000', unitsPerMM: 1000000, steps: [1000000, 750000] },
   { kind: 'sch', file: 'gate-c.kicad_sch', id: 'c2222222-2222-4222-8222-222222222222',
-    start: '508000,508000', steps: [12700, 12700] },
+    start: '508000,508000', unitsPerMM: 10000, steps: [12700, 12700] },
 ];
 
 const apiPath = (file) => `/api/scopes/default/projects/gate-c/files/${file}`;
@@ -60,7 +62,7 @@ async function ready(page, testCase) {
   await page.waitForFunction((id) => {
     const m = globalThis.Module;
     return typeof m?.kicadCollabGetPos === 'function' &&
-      typeof m?.kicadCollabTestMoveFirst === 'function' &&
+      !m.kicadOpenFileBusy?.() && m.kicadPluginEditVersion?.() === 1 &&
       /^-?\d+,-?\d+$/.test(m.kicadCollabGetPos(id));
   }, testCase.id, { timeout: 120000 });
 }
@@ -201,11 +203,54 @@ function newPosition(origin, [dx, dy]) {
   return `${x + dx},${y + dy}`;
 }
 
-async function localMove(client, testCase, [dx, dy], target) {
-  const moved = await client.page.evaluate(({ dx, dy }) => globalThis.Module.kicadCollabTestMoveFirst(dx, dy), { dx, dy });
-  assert.equal(moved, testCase.id, `${client.id} native move returned an unexpected UUID`);
-  await waitFor(`${client.id} native edit did not commit ${target}`, async () =>
+function translatedItem(testCase, target) {
+  const precision = Math.log10(testCase.unitsPerMM);
+  const [startX, startY] = target.split(',').map((value) => Number(value) / testCase.unitsPerMM);
+  const x = startX.toFixed(precision);
+  const y = startY.toFixed(precision);
+  const end = (startX + 50.8).toFixed(precision);
+  if (testCase.kind === 'pcb') {
+    return `(segment (start ${x} ${y}) (end ${end} ${y}) (width 0.4) (layer "F.Cu")
+      (net "${netName}") (uuid "${testCase.id}"))`;
+  }
+  return `(wire (pts (xy ${x} ${y}) (xy ${end} ${y})) (stroke (width 0) (type default))
+    (uuid "${testCase.id}"))`;
+}
+
+async function localMove(client, testCase, target) {
+  const edit = { label: 'Gate C translation', upsert: [{ sexpr: translatedItem(testCase, target) }], remove: [] };
+  const queued = await client.page.evaluate((edit) => JSON.parse(globalThis.Module.kicadPluginEditItems(JSON.stringify(edit))), edit);
+  assert(queued.ok && Number.isSafeInteger(queued.operation) && queued.operation > 0,
+    `${client.id} rejected UUID-specific native edit: ${JSON.stringify(queued)}`);
+  const settled = await client.page.waitForFunction((id) => {
+    const result = JSON.parse(globalThis.Module.kicadPluginEditStatus(id));
+    return result.status === 'queued' ? null : result;
+  }, queued.operation, { timeout: 30000 });
+  const nativeCommit = await settled.jsonValue();
+  assert.equal(nativeCommit.status, 'applied', `${client.id} native edit did not commit: ${JSON.stringify(nativeCommit)}`);
+  assert.deepEqual(nativeCommit.changed, [testCase.id], 'Native commit changed an unexpected item');
+  assert.deepEqual(nativeCommit.added, [], 'Native commit added an item during translation');
+  assert.deepEqual(nativeCommit.removed, [], 'Native commit removed an item during translation');
+  await waitFor(`${client.id} native editor did not reflect the committed position ${target}`, async () =>
     await position(client.page, testCase.id) === target);
+  return nativeCommit;
+}
+
+// Read both public Yjs item-body encodings emitted by the pinned shared codec.
+function children(node, key) {
+  if (Array.isArray(node)) return node.filter((slot) => slot.k === key).map((slot) => slot.v);
+  if (!node) return [];
+  return (node['#attr_order'] ?? []).filter((entry) => entry.startsWith(`${key}#`) && Object.hasOwn(node, entry))
+    .map((entry) => node[entry]);
+}
+
+function serverPosition(testCase, event) {
+  const item = event.items[testCase.id];
+  if (!item) return null;
+  const [tuple] = testCase.kind === 'pcb' ? children(item.body, 'start') :
+    children(children(item.body, 'pts')[0], 'xy');
+  if (!Array.isArray(tuple) || tuple.length !== 2 || !tuple.every(({ atom }) => Number.isFinite(Number(atom)))) return null;
+  return tuple.map(({ atom }) => Math.round(Number(atom) * testCase.unitsPerMM)).join(',');
 }
 
 async function editAndReconnect(ctx, testCase, [a, b], result) {
@@ -216,13 +261,14 @@ async function editAndReconnect(ctx, testCase, [a, b], result) {
     const changeOffset = eventsFor(ctx, testCase, 'change').length;
     const start = performance.now();
     expected = newPosition(expected, testCase.steps);
-    await localMove(sender, testCase, testCase.steps, expected);
+    const nativeCommit = await localMove(sender, testCase, expected);
     const change = await waitFor(`${sender.id} edit ${index + 1} was never received by the actual sync server`, () =>
-      eventsFor(ctx, testCase, 'change').slice(changeOffset).find((event) => event.client === sender.id && event.items[testCase.id]));
+      eventsFor(ctx, testCase, 'change').slice(changeOffset).find((event) => event.client === sender.id &&
+        serverPosition(testCase, event) === expected));
     await waitFor(`${receiver.id} never observed ${sender.id} edit ${index + 1} at ${expected}`, async () =>
       await position(receiver.page, testCase.id) === expected);
     updates.push({ sender: sender.id, receiver: receiver.id, expected,
-      confirmed: await position(receiver.page, testCase.id), observedMs: performance.now() - start, change });
+      confirmed: await position(receiver.page, testCase.id), observedMs: performance.now() - start, nativeCommit, change });
   }
   const before = expected;
   const clientIds = ctx.sync.clients().filter((connection) => connection.client === B).map(({ id }) => id);
@@ -232,11 +278,12 @@ async function editAndReconnect(ctx, testCase, [a, b], result) {
     await waitFor('Firefox WebSocket still active while blocked', () => !ctx.sync.clients().some(({ client }) => client === B));
     const changeOffset = eventsFor(ctx, testCase, 'change').length;
     expected = newPosition(expected, testCase.steps);
-    await localMove(a, testCase, testCase.steps, expected);
+    const nativeCommit = await localMove(a, testCase, expected);
     const change = await waitFor('Chromium edit during Firefox outage did not reach the server', () =>
-      eventsFor(ctx, testCase, 'change').slice(changeOffset).find((event) => event.client === A && event.items[testCase.id]));
+      eventsFor(ctx, testCase, 'change').slice(changeOffset).find((event) => event.client === A &&
+        serverPosition(testCase, event) === expected));
     assert.equal(await position(b.page, testCase.id), before, 'Disconnected Firefox changed before WebSocket resumed');
-    result.outage = { previousFirefoxConnections: clientIds, firefoxWhileBlocked: before, target: expected, change };
+    result.outage = { previousFirefoxConnections: clientIds, firefoxWhileBlocked: before, target: expected, nativeCommit, change };
   } finally {
     ctx.sync.unblockClient(B);
   }
@@ -284,37 +331,60 @@ function violationTypes(report) {
   return groups.flatMap(({ violations }) => (violations ?? []).map(({ type, severity }) => `${severity}:${type}`)).sort();
 }
 
+function schematicConnectivity(text) {
+  const section = text.match(/<nets\b[^>]*>([\s\S]*?)<\/nets>/)?.[1];
+  assert(section, 'Signed native schematic export omitted the nonempty nets section');
+  const nets = [...section.matchAll(/<net\b[^>]*\bname="([^"]+)"[^>]*>([\s\S]*?)<\/net>/g)]
+    .map(([, name, body]) => [name, [...body.matchAll(/<node\b[^>]*\bref="([^"]+)"[^>]*\bpin="([^"]+)"/g)]
+      .map(([, reference, pin]) => `${reference}:${pin}`).sort()])
+    .sort(([a], [b]) => a.localeCompare(b));
+  assert.deepEqual(nets.find(([name]) => name === netName)?.[1], netTerminals,
+    'Signed native schematic netlist did not contain both connected test terminals');
+  return nets;
+}
+
+function boardConnectivity(text) {
+  const records = text.split(/\r?\n/).filter((line) => /^(?:027|307|317|327|367)/.test(line)).sort();
+  const terminals = records.filter((row) => row.slice(3, 17).trim() === netName)
+    .map((row) => `${row.slice(20, 26).trim()}:${row.slice(27, 31).trim()}`).sort();
+  assert.deepEqual(terminals, netTerminals, 'Signed native board export did not contain both connected test pads');
+  return records;
+}
+
 async function nativeChecks(ctx, testCase, baseline, saved, result, dir) {
   const mode = testCase.kind === 'sch' ? 'erc' : 'drc';
   const nativeResults = result.native = {};
   const outputs = {};
-  for (const [name, bytes] of [['baseline', baseline], ['saved', saved]]) {
-    const path = join(dir, name, testCase.file);
+  const run = async (label, argv) => {
+    const native = await ctx.native(argv, { allowFailure: true });
+    nativeResults[label] = { argv, ...native };
+    assert.equal(native.code, 0, `Signed native KiCad ${label} failed for ${testCase.file}: ${native.stderr}`);
+  };
+  for (const [name, bytes] of [['baseline', baseline], ['saved', saved], ['native-resaved', saved]]) {
+    const caseDir = join(dir, name);
+    await mkdir(caseDir, { recursive: true });
+    const path = join(caseDir, testCase.file);
     const rulesJSON = join(dir, `${testCase.kind}-${name}-${mode}.json`);
     const netlist = join(dir, `${testCase.kind}-${name}.${testCase.kind === 'sch' ? 'xml' : 'd356'}`);
     await writeFile(path, bytes);
-    const run = async (label, argv) => {
-      const native = await ctx.native(argv, { allowFailure: true });
-      nativeResults[`${name}-${label}`] = { argv, ...native };
-      assert.equal(native.code, 0, `Signed native KiCad ${label} failed for ${name} ${testCase.file}: ${native.stderr}`);
-    };
-    await run(mode, [testCase.kind, mode, '--format', 'json', '-o', rulesJSON, path]);
-    await run('netlist', testCase.kind === 'sch' ? ['sch', 'export', 'netlist', '--format', 'kicadxml', '-o', netlist, path] :
+    if (name === 'native-resaved') {
+      await run('native-reopen-and-save', [testCase.kind, 'upgrade', '--force', path]);
+      nativeResults.nativeResavedSha256 = sha256(await readFile(path));
+    }
+    await run(`${name}-${mode}`, [testCase.kind, mode, '--format', 'json', '-o', rulesJSON, path]);
+    await run(`${name}-netlist`, testCase.kind === 'sch' ? ['sch', 'export', 'netlist', '--format', 'kicadxml', '-o', netlist, path] :
       ['pcb', 'export', 'ipcd356', '-o', netlist, path]);
+    const nativeText = await readFile(netlist, 'utf8');
     outputs[name] = { violations: violationTypes(JSON.parse(await readFile(rulesJSON, 'utf8'))),
-      netlist: await readFile(netlist, 'utf8') };
+      connectivity: testCase.kind === 'sch' ? schematicConnectivity(nativeText) : boardConnectivity(nativeText) };
   }
-  nativeResults.violations = { baseline: outputs.baseline.violations, saved: outputs.saved.violations };
-  assert.deepEqual(outputs.saved.violations, outputs.baseline.violations,
-    `${testCase.file} changed the signed native ${mode.toUpperCase()} violation inventory`);
-  const connectivity = (text) => testCase.kind === 'sch' ?
-    text.match(/<nets\b[^>]*\/>|<nets\b[^>]*>[\s\S]*?<\/nets>/)?.[0] :
-    text.split(/\r?\n/).filter((line) => /^(?:[1-8]\d{2})\s/.test(line)).sort();
-  const expected = connectivity(outputs.baseline.netlist);
-  const actual = connectivity(outputs.saved.netlist);
-  assert(expected !== undefined && actual !== undefined, 'Native netlist omitted its connectivity section');
-  nativeResults.connectivity = { baseline: expected, saved: actual };
-  assert.deepEqual(actual, expected, 'Native exported connectivity changed unexpectedly');
+  nativeResults.nativeReports = outputs;
+  for (const name of ['saved', 'native-resaved']) {
+    assert.deepEqual(outputs[name].violations, outputs.baseline.violations,
+      `${testCase.file} changed the signed native ${mode.toUpperCase()} violation inventory after ${name}`);
+    assert.deepEqual(outputs[name].connectivity, outputs.baseline.connectivity,
+      `${testCase.file} changed signed native exported connectivity after ${name}`);
+  }
 }
 
 const percentile = (values, rate) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * rate) - 1];
@@ -335,7 +405,7 @@ export async function gateC(ctx) {
   let sampler;
   let sampleInFlight;
   try {
-    await Promise.all([mkdir(join(dir, 'baseline'), { recursive: true }), mkdir(join(dir, 'saved'), { recursive: true })]);
+    await mkdir(dir, { recursive: true });
     const sample = () => {
       if (sampleInFlight) return;
       sampleInFlight = snapshotProcesses().then((rss) => {
