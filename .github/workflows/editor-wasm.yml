@@ -100,6 +100,15 @@ jobs:
             upstream/build-wasm/stamps
           key: ${{ steps.dependency-cache.outputs.cache-primary-key }}
 
+      - name: Apply the pinned editor-only compatibility patch
+        run: |
+          patch=patches/no-3d-viewer-config.patch
+          git -C "$SOURCE_DIR" apply --check "$GITHUB_WORKSPACE/$patch"
+          git -C "$SOURCE_DIR" apply "$GITHUB_WORKSPACE/$patch"
+          test "$(git -C "$SOURCE_DIR" diff --name-only)" = wasm/stubs/3d_viewer_stub.cpp
+          sha256sum "$patch" > "$EVIDENCE_DIR/source-patch.sha256"
+          git -C "$SOURCE_DIR" diff --binary > "$EVIDENCE_DIR/source-patch.diff"
+
       - name: Build the merged schematic and PCB editor
         id: editor
         timeout-minutes: 330

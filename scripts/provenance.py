@@ -72,7 +72,8 @@ for path in sorted((source / "build-wasm").glob("**/CMakeCache.txt")):
     if path.is_file():
         lines = [line for line in path.read_text(errors="replace").splitlines()
                  if any(key in line for key in ("CMAKE_BUILD_TYPE:", "CMAKE_CXX_FLAGS", "CMAKE_C_FLAGS",
-                                                "INTERPROCEDURAL_OPTIMIZATION", "KICAD_BUILD_3D_VIEWER:"))]
+                                                "INTERPROCEDURAL_OPTIMIZATION", "KICAD_BUILD_3D_VIEWER:",
+                                                "KICAD_BUILD_3D_VIEWER_WASM:"))]
         configs.append({"path": str(path.relative_to(source)), "sha256": sha(path), "flags": lines})
 record["generated_cmake_settings"] = configs
 (evidence / f"provenance-{stage}.json").write_text(json.dumps(record, indent=2) + "\n")

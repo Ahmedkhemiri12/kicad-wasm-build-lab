@@ -39,6 +39,14 @@ paid runners. It leaves the repository's standard cache size limit unchanged.
 The exact result cache key appears in the job summary. Caches are temporary and
 can be evicted; they are not a permanent release archive.
 
+## No-3D compatibility patch
+
+The unpatched build reached `wasm-ld` but failed because the no-3D viewer stub
+omitted `EDA_3D_VIEWER_FRAME::config() const`. The tracked patch supplies the
+same settings accessor as the full viewer. CI verifies the pristine upstream
+pins before applying it, then records the patch SHA-256 and the applied diff.
+The patch is a modification of PCBJam code and follows the upstream license.
+
 ## Automatic browser check
 
 After a successful manual build on this repository's `main` branch,
