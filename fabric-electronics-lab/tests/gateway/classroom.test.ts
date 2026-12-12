@@ -54,7 +54,43 @@ test('signed classroom sessions, persisted native Yjs and exclusive drive', { ti
     browserVersions: {} as Record<string, string>,
     failure: null as string | null,
   };
-  t.after(() => writeFile(resolve(receipts, 'e3-classroom.json'), JSON.stringify(result, null, 2) + '\n'));
+  t.after(async () => {
+    const report = [
+      '# Gate E3 classroom gateway',
+      '',
+      '**' + result.status.toUpperCase() + '**',
+      '',
+      'Browser builds observed in CI — ' + JSON.stringify(result.browserVersions),
+      '',
+      '| Authorization or persistence check | Observed result |',
+      '| --- | --- |',
+      ...result.authorization.map(row => '| ' + row.check + ' | ' + row.status + ' |'),
+      '',
+      'The probe exercises the native KiCad file mapping from the pinned public codec.',
+      'WebSocket frames observed during the probe — ' + result.websocket.length + ' connections.',
+      '',
+      'Authorized native edits observed by peers and PostgreSQL',
+      '',
+      ...result.operations.map(row => '- ' + row.actor + ' in ' + row.path + ' reached ' + row.state.join(', ') + ' mm.'),
+      '',
+      'Immutable audit records read from the owner-only API — ' + result.verification.audit.length,
+      '',
+      'External requests observed — ' + result.externalAttempts.length,
+      '',
+      'Full evidence is in e3-classroom.json. Native checkpoint bytes, when produced, are in e3-native-checkpoint/.',
+      '',
+    ];
+    if (result.verification.checkpoint) {
+      const checkpoint = result.verification.checkpoint;
+      report.push('Snapshot ' + checkpoint.id + ' advanced to generation ' + checkpoint.generation + '.',
+        'The file manifest SHA-256 is ' + checkpoint.manifestSha256 + '.', '');
+    }
+    if (result.failure) report.push('The qualification stopped with this assertion or runtime error.', '', '```text', result.failure, '```', '');
+    await Promise.all([
+      writeFile(resolve(receipts, 'e3-classroom.json'), JSON.stringify(result, null, 2) + '\n'),
+      writeFile(resolve(receipts, '03_collab_tutor.md'), report.join('\n')),
+    ]);
+  });
   t.after(() => pool.end());
   try {
     await migrate(pool);
@@ -247,9 +283,11 @@ test('signed classroom sessions, persisted native Yjs and exclusive drive', { ti
     result.authorization.push({ check: 'viewer update denied with peer and durable state unchanged', status: 'denied', evidence: viewerDenied });
 
     await api('viewer', classroom + '/request', {}, 403);
+    result.authorization.push({check: 'viewer drive request rejected', status: 403});
     const requested = (await api('tutor', classroom + '/request', {})).drive as Drive;
     assert.equal(requested.pendingTutorId, actors.tutor);
     await api('tutor', classroom + '/grant', { tutorId: actors.tutor, epoch: requested.epoch }, 403);
+    result.authorization.push({check: 'tutor self-grant rejected', status: 403});
     const grant = (await api('student', classroom + '/grant', { tutorId: actors.tutor, epoch: requested.epoch })).drive as Drive;
     assert.equal(grant.activeTutorId, actors.tutor);
     assert.equal((await api('student', classroom)).canDrive, false);
@@ -284,6 +322,7 @@ test('signed classroom sessions, persisted native Yjs and exclusive drive', { ti
     await peerPosition(schematic, schematicId, expected.get(schematic)!, [student, viewer]);
     result.authorization.push({ check: 'revoked tutor state-vector response denied', status: 'denied', evidence: syncDenied });
     await api('tutor', classroom + '/checkpoint', { parentId: baseline.id }, 403);
+    result.authorization.push({check: 'revoked tutor checkpoint rejected', status: 403});
 
     // Competing saves with the same parent get one generation even when WebSocket
     // state from both files is checkpointed together.
@@ -293,6 +332,7 @@ test('signed classroom sessions, persisted native Yjs and exclusive drive', { ti
     });
     const saves = await Promise.all([save(), save()]);
     assert.deepEqual(saves.map(response => response.status).sort(), [201, 409]);
+    result.authorization.push({check: 'competing cross-file checkpoints with the same parent', status: '201 accepted, 409 stale parent'});
     const accepted = saves.find(response => response.status === 201)!;
     const { snapshot } = await accepted.json() as {snapshot: Snapshot};
     assert.equal(snapshot.parentId, baseline.id);

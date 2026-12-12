@@ -8,7 +8,7 @@ case "$E2E4_PROFILE" in
     sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,SOURCE_DIR,EDITOR_DIR,E2E4_EVIDENCE,E2_PROFILE_DIR,E2_TLS_DIR,E2_TELEMETRY_FIXTURE \
       unshare --net -- bash -ec '
         ip link set lo up
-        exec runuser -p -u "$1" -- xvfb-run -a "$2" tests/browser/telemetry.mjs
+        exec runuser -u "$1" -- xvfb-run -a "$2" tests/browser/telemetry.mjs
       ' bash "$(id -un)" "$(command -v node)"
     ;;
   E2)

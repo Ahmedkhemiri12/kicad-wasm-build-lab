@@ -157,6 +157,16 @@ async function sampleSingle(engine, fixture) {
     assert.equal(row.browserWire.encoding, 'br');
     assert.equal(row.browserWire.bytes, output.wire['/wasm/kicad_editor.wasm'].br.wireBytes);
     assert.match(row.browserWire.cache, /immutable/);
+    const timing = await browser.page.evaluate(() =>
+      [...performance.getEntriesByType('navigation'), ...performance.getEntriesByType('resource')]
+        .map(({ name, transferSize, encodedBodySize, decodedBodySize }) => ({ name, transferSize, encodedBodySize, decodedBodySize })));
+    assert(timing.some(entry => entry.name.endsWith('/kicad_editor.wasm') && entry.encodedBodySize === row.browserWire.bytes),
+      'Browser Resource Timing did not confirm the encoded WASM body size');
+    row.coldTransfer = {
+      totalBytes: timing.reduce((sum, item) => sum + item.transferSize, 0),
+      encodedBodyBytes: timing.reduce((sum, item) => sum + item.encodedBodySize, 0),
+      resources: timing,
+    };
     await delay(1700);
     if (sampleError) throw sampleError;
     assert(row.samples >= 6 && row.peakRssKiB > 0);
@@ -196,6 +206,7 @@ async function exerciseCandidates() {
     }
     assert.equal(output.candidates.navigation.length, 3);
     const preview = await browser.page.locator('meta[property="og:image"]').getAttribute('content');
+    assert.equal(preview, '/favicon.svg');
     assert.equal(new URL(preview, origin).origin, origin);
     output.candidates.preview = preview;
     // The test presents the exact audited literals. Routing is a downstream tripwire.
