@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client';
 import { ArrowDownToLine, AudioLines, CircuitBoard, ClipboardList, Cpu, GitCompare, PanelRight,
   ListFilter, LogOut, MessageSquare, Radio, Save, ScanEye, ShieldCheck, X } from 'lucide-react';
+import { useShellCrossProbe } from './cross-probe.js';
 import './workspace.css';
 
 type Snapshot = { id: string; generation: number; manifestSha256: string;
   manifest: {path: string; sha256: string; bytes: number}[] };
-type Project = { id: string; name: string; kicadVersion: string };
+type Project = { id: string; name: string; kicadVersion: string; design_review_status?: 'pending_ee_review' | null };
 type Job = { id: string; kind: string; status: string; snapshot_id: string; output_sha256: string;
   findings: number | null; files: {name: string; sha256: string}[] };
 type Part = {id: string; name: string; manufacturer: string; mpn: string; supplier: string;
@@ -31,7 +32,6 @@ const jobKinds = [
   { id: 'erc', label: 'Run ERC' }, { id: 'drc', label: 'Run DRC' },
   { id: 'mfg_pack', label: 'Build manufacturing ZIP' }, { id: 'mcad_package', label: 'Build MCAD package' },
 ];
-const revision = (generation: number) => generation === 1 ? 'Initial import' : 'Revision ' + (generation - 1);
 
 async function api<T>(url: string, method = 'GET', body?: unknown): Promise<T> {
   const response = await fetch(url, {
@@ -81,6 +81,7 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
   const [canDrive, setCanDrive] = useState(false);
   const [pane, setPane] = useState<Pane>('Schematic');
   const [tool, setTool] = useState<'Schematic'|'PCB'>('Schematic');
+  const [schematicSheet, setSchematicSheet] = useState('');
   const [drawer, showDrawer] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -238,13 +239,24 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
     });
   }
 
-  const file = head?.manifest.find(file => file.path.endsWith(tool === 'PCB' ? '.kicad_pcb' : '.kicad_sch'));
+  const board = head?.manifest.find(file => file.path.endsWith('.kicad_pcb'));
+  const sheets = head?.manifest.filter(file => file.path.endsWith('.kicad_sch')) ?? [];
+  const mainSheet = sheets.find(file => file.path === board?.path.replace(/\.kicad_pcb$/, '.kicad_sch')) ?? sheets[0];
+  const selectedSheet = sheets.find(file => file.path === schematicSheet) ?? mainSheet;
+  const file = tool === 'PCB' ? board : selectedSheet;
   const editorUrl = file ? '/default/projects/' + projectId + '/' + file.path.split('/').map(encodeURIComponent).join('/') + '?theme=dark' : '';
+  function revision(generation: number) {
+    if (project?.design_review_status === 'pending_ee_review') return 'Revision ' + generation;
+    return generation === 1 ? 'Initial import' : 'Revision ' + (generation - 1);
+  }
   const shown = review.filter(row => !row.parent_id && (!reviewFilter || row.target_ref.toLowerCase().includes(reviewFilter.toLowerCase())));
   const latest = (kind: string) => jobs.find(job => job.kind === kind && job.status === 'succeeded');
   const download = (job: Job, file: string) => jobPath + '/' + job.id + '/files/' + file;
   const mfg = latest('mfg_pack'), mcad = latest('mcad_package');
   const presentPeer = peers.find(peer => peer.presenting) ?? peers[0];
+  const probeInstance = useShellCrossProbe(frame, { projectId, userId, tool, editorUrl, canDrive, select,
+    hasCounterpart: Boolean(head?.manifest.some(entry => entry.path.endsWith(tool === 'PCB' ? '.kicad_sch' : '.kicad_pcb'))),
+  });
 
   useEffect(() => {
     if (frame.current) frame.current.inert = !canDrive;
@@ -259,7 +271,8 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
     <header className="top">
       <Brand/>
       <div className="project"><strong>{project?.name ?? 'Loading project'}</strong>
-        <span>{head ? revision(head.generation) : 'Project'} · {project?.kicadVersion ?? 'KiCad'}</span></div>
+        <span>{head ? revision(head.generation) : 'Project'} · {project?.kicadVersion ?? 'KiCad'}
+          {project?.design_review_status === 'pending_ee_review' && ' · Pending EE review'}</span></div>
       <div className="classroom">
         <div className="avatars" aria-label="Live collaborators">
           <span className="avatar self" title={userId}>{userId.slice(0, 1).toUpperCase()}</span>
@@ -289,6 +302,10 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
     <nav className="tabs" aria-label="Workspace sections">
       {panes.map(({title, icon: Icon}) => <button key={title} aria-current={pane === title ? 'page' : undefined}
         onClick={() => select(title)}><Icon size={16}/>{title}</button>)}
+      {pane === 'Schematic' && sheets.length > 1 && <select aria-label="Schematic sheet"
+        value={selectedSheet?.path} onChange={event => {
+          setSchematicSheet(event.target.value); setPresenting(false); setFollowing(undefined); setPeers([]);
+        }}>{sheets.map(sheet => <option key={sheet.path} value={sheet.path}>{sheet.path}</option>)}</select>}
       <button className="drawer-toggle" onClick={() => showDrawer(!drawer)} aria-pressed={drawer}>
         <PanelRight size={17}/> Review
       </button>
@@ -301,8 +318,8 @@ function Workspace({ userId, projectId, onSignOut }: { userId: string; projectId
     <div className={'content' + (drawer ? ' has-drawer' : '')}>
       <main className="work-area">
         {editorUrl && <div className="editor" hidden={pane !== 'Schematic' && pane !== 'PCB'}>
-          <iframe key={canDrive ? 'driver' : 'observer'} allow="cross-origin-isolated"
-            ref={frame} title={tool + ' native editor'} src={editorUrl}/>
+          <iframe key={probeInstance} allow="cross-origin-isolated"
+            ref={frame} title={tool + ' native editor'} src={editorUrl + '&shellProbe=' + probeInstance}/>
         </div>}
 
         {pane === 'BOM & Parts' && <section className="panel parts">

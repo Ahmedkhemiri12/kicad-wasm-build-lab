@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Pool, PoolClient } from 'pg';
 import { JwtAuthority, identity, roles, type Principal, type Queryable, type Role } from './auth.js';
-import { limits, readArchive, validateFiles, validatePath, type FileInput } from './archive.js';
+import { limits, readArchive, trustedStepModelPath, validateFiles, validatePath, type FileInput } from './archive.js';
 import { HttpError, assertInput, bearer, json, readBody, readJson, record, sendError } from './http.js';
 import { sha256, type ObjectStore } from './store.js';
 
@@ -14,7 +14,7 @@ export { limits, validatePath } from './archive.js';
 export type { FileInput } from './archive.js';
 
 const projectColumns = 'id, tenant_id AS "tenantId", name, visibility, kicad_version AS "kicadVersion", ' +
-  'external_project_id AS "externalProjectId", created_by AS "createdBy", created_at AS "createdAt"';
+  'external_project_id AS "externalProjectId", design_review_status, created_by AS "createdBy", created_at AS "createdAt"';
 const snapshotColumns = 'id, project_id AS "projectId", generation, parent_id AS "parentId", ' +
   'toolchain_id AS "toolchainId", manifest, manifest_sha256 AS "manifestSha256", created_by AS "createdBy", created_at AS "createdAt"';
 
@@ -28,6 +28,7 @@ export interface Project {
   visibility: 'private' | 'classroom';
   kicadVersion: '10.0.7';
   externalProjectId: string | null;
+  design_review_status: 'pending_ee_review' | null;
   createdBy: string;
   createdAt: Date;
 }
@@ -131,12 +132,14 @@ export class ProjectService {
     return rows;
   }
 
-  createProject(principal: Principal, name: string, visibility: Project['visibility']): Promise<Project> {
+  createProject(principal: Principal, name: string, visibility: Project['visibility'],
+    designReviewStatus: Project['design_review_status'] = null): Promise<Project> {
     return inTransaction(this.pool, async db => {
       const id = randomUUID();
       const { rows } = await db.query<Project>(
-        'INSERT INTO electronics_projects (id,tenant_id,name,visibility,created_by) VALUES ($1,$2,$3,$4,$5) RETURNING ' +
-          projectColumns, [id, principal.tenantId, name, visibility, principal.userId],
+        'INSERT INTO electronics_projects (id,tenant_id,name,visibility,created_by,design_review_status)' +
+          ' VALUES ($1,$2,$3,$4,$5,$6) RETURNING ' +
+          projectColumns, [id, principal.tenantId, name, visibility, principal.userId, designReviewStatus],
       );
       await db.query('INSERT INTO electronics_project_members (project_id,user_id,role) VALUES ($1,$2,$3)',
         [id, principal.userId, 'owner']);
@@ -183,12 +186,29 @@ export class ProjectService {
   // Call with the project transaction lock held. Authorization belongs to the
   // request adapter, since the classroom applies drive ownership as well as roles.
   async createSnapshot(db: PoolClient, projectId: string, actorId: string,
-    { parentId, files }: { parentId: string | null; files: readonly FileInput[] }): Promise<Snapshot> {
-    const validated = validateFiles(files);
+    { parentId, files, trustedStepModels }: { parentId: string | null; files: readonly FileInput[];
+      trustedStepModels?: ReadonlyMap<string, string> }): Promise<Snapshot> {
     const head = await this.getHead(projectId, db);
     if ((head?.id ?? null) !== (parentId?.toLowerCase() ?? null)) {
       throw new HttpError(409, 'snapshot_parent_conflict');
     }
+    // Internal installation can bind exact supplier model bytes. Classroom
+    // checkpoints may carry those same models forward from their parent.
+    const models = new Map<string, string>(head?.manifest.filter(file => trustedStepModelPath.test(file.path))
+      .map(file => [file.path, file.sha256]));
+    for (const [path, digest] of trustedStepModels ?? []) {
+      if (!trustedStepModelPath.test(path) || !/^[a-f0-9]{64}$/.test(digest))
+        throw new HttpError(400, 'invalid_trusted_step_model_binding');
+      models.set(path, digest);
+    }
+    const approved = new Set<string>();
+    for (const file of files) {
+      if (!trustedStepModelPath.test(file.path) || !models.has(file.path)) continue;
+      if (file.bytes.length > limits.fileBytes || file.bytes.subarray(0, 13).toString('ascii') !== 'ISO-10303-21;' ||
+          sha256(file.bytes) !== models.get(file.path)) throw new HttpError(400, 'unverified_step_model_bytes');
+      approved.add(file.path);
+    }
+    const validated = validateFiles(files, approved);
     const manifest: ManifestFile[] = [];
     for (const file of validated) {
       manifest.push({ path: file.path, sha256: await this.store.put(file.bytes), bytes: file.bytes.length });

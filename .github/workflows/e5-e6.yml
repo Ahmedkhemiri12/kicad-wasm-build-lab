@@ -1,0 +1,140 @@
+name: Electronics Lab E5 and E6
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        type: choice
+        description: Qualification profile
+        options: [shell-fixes, board, benchmark, mechanical, all]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e5-e6-${{ github.ref }}-${{ inputs.profile }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.event.repository.private == false
+    name: E5 E6 ${{ matrix.profile }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(inputs.profile == 'all' && '["shell-fixes","benchmark","mechanical"]' || format('["{0}"]', inputs.profile)) }}
+    services:
+      postgres:
+        image: postgres:14-bookworm
+        env:
+          POSTGRES_USER: lab_ci
+          POSTGRES_PASSWORD: disposable-local-ci
+          POSTGRES_DB: lab_ci
+        ports:
+          - 15432:5432
+        options: --health-cmd "pg_isready -U lab_ci -d lab_ci" --health-interval 5s --health-timeout 4s --health-retries 12
+    env:
+      E5_PROFILE: ${{ matrix.profile }}
+      E2E4_PROFILE: ${{ ((matrix.profile == 'shell-fixes' || matrix.profile == 'benchmark') && 'shell') || 'worker' }}
+      E5_SHELL_CROSS_PROBE: '1'
+      SOURCE_DIR: ${{ github.workspace }}/upstream
+      EDITOR_DIR: ${{ github.workspace }}/artifacts/editor
+      E05_EVIDENCE: ${{ github.workspace }}/receipts/E5_E6
+      E2E4_EVIDENCE: ${{ github.workspace }}/receipts/E5_E6
+      E4S_EVIDENCE: ${{ github.workspace }}/receipts/E5_E6
+      E5_E6_EVIDENCE: ${{ github.workspace }}/receipts/E5_E6
+      EDITOR_CACHE: editor-result-v1-48944745243-1-38ae0b1766bf73d5dd29196b9f26616b12dd6bf5
+      DATABASE_URL: postgresql://lab_ci:disposable-local-ci@127.0.0.1:15432/lab_ci
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out isolated electronics lab
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Restore exact cached editor and provenance
+        id: editor
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            artifacts/editor
+            evidence
+          key: ${{ env.EDITOR_CACHE }}
+          fail-on-cache-miss: true
+
+      - name: Verify published source and exact cached editor
+        env:
+          EXACT_CACHE_HIT: ${{ steps.editor.outputs.cache-hit }}
+        run: |
+          bash scripts/acquire-source.sh "$SOURCE_DIR" "$E5_E6_EVIDENCE/source"
+          python3 scripts/e05-verify-cache.py
+
+      - name: Select Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Install locked laboratory and sandbox dependencies
+        run: bash fabric-electronics-lab/ci/prepare-runner.sh
+
+      - name: Apply exact GPL classroom presence patch
+        if: env.E2E4_PROFILE == 'shell'
+        run: |
+          patch="$GITHUB_WORKSPACE/patches/e4-shell-presence-capacity.patch"
+          git -C "$SOURCE_DIR" apply --check --index "$patch"
+          git -C "$SOURCE_DIR" apply "$patch"
+          cp "$patch" "$E5_E6_EVIDENCE/corresponding-source/"
+          (cd "$E5_E6_EVIDENCE/corresponding-source" && sha256sum e4-shell-presence-capacity.patch > presence-patch.sha256)
+
+      - name: Build shell and browser-only editor frontend
+        if: env.E2E4_PROFILE == 'shell'
+        run: |
+          bash fabric-electronics-lab/ci/prepare-frontend.sh
+          npm --prefix fabric-electronics-lab run build:shell
+
+      - name: Prepare signed native KiCad
+        id: native
+        run: bash scripts/prepare-native-reference.sh "$E5_E6_EVIDENCE/native-reference"
+
+      - name: Prepare pinned mechanical verification kernel
+        if: matrix.profile == 'mechanical'
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-venv
+          python3 -m venv "$RUNNER_TEMP/e6-ocp"
+          "$RUNNER_TEMP/e6-ocp/bin/pip" install --only-binary=:all: --require-hashes -r fabric-electronics-lab/src/mcad/ocp-requirements.txt
+          echo "E6_OCP_VENV=$RUNNER_TEMP/e6-ocp" >> "$GITHUB_ENV"
+
+      - name: Execute qualification profile
+        timeout-minutes: 35
+        env:
+          NATIVE_KICAD_APP_RUN: ${{ steps.native.outputs.apprun }}
+        run: bash fabric-electronics-lab/ci/run-e5-e6.sh
+
+      - name: Type-check integrated electronics lab
+        if: always() && matrix.profile == 'shell-fixes'
+        run: npm --prefix fabric-electronics-lab run typecheck 2>&1 | tee "$E5_E6_EVIDENCE/typescript.log"
+
+      - name: Hash and verify engineering receipts
+        if: always()
+        run: |
+          mkdir -p "$E5_E6_EVIDENCE"
+          cd "$E5_E6_EVIDENCE"
+          find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -r -0 sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          for report in 0*.md; do
+            if [[ -f $report ]]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+
+      - name: Publish SHA-256 engineering receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: E5_E6-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: receipts/E5_E6
+          if-no-files-found: error
+          retention-days: 7

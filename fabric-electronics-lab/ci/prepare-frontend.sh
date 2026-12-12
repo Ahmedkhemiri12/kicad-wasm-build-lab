@@ -26,6 +26,13 @@ for file, old, new, count in replacements:
     target.write_text(body.replace(old, new))
 PY
 if [[ $E2E4_PROFILE == shell ]]; then
+  if [[ ${E5_SHELL_CROSS_PROBE:-0} == 1 ]]; then
+    cross_probe_patch="$PWD/patches/e5-shell-cross-probe.patch"
+    git -C "$SOURCE_DIR" apply --check --index "$cross_probe_patch"
+    git -C "$SOURCE_DIR" apply "$cross_probe_patch"
+    cp "$cross_probe_patch" "$E2E4_EVIDENCE/e5-shell-cross-probe.patch"
+    (cd "$E2E4_EVIDENCE" && sha256sum e5-shell-cross-probe.patch > e5-shell-cross-probe.sha256)
+  fi
   python3 fabric-electronics-lab/ci/patch-editor-shell.py "$SOURCE_DIR"
 fi
 git -C "$SOURCE_DIR" diff --check
@@ -33,6 +40,7 @@ git -C "$SOURCE_DIR" diff -- web/standalone > "$E2E4_EVIDENCE/standalone-overlay
 if [[ $E2E4_PROFILE == shell ]]; then
   git -C "$SOURCE_DIR" rev-parse HEAD > "$E2E4_EVIDENCE/shell-editor-overlay-upstream.txt"
   git -C "$SOURCE_DIR" diff -- web/standalone/src/components/WasmTool.tsx \
+    web/standalone/src/components/wasm-tool/cross-probe.ts \
     web/standalone/src/recovery/tab-census.ts > "$E2E4_EVIDENCE/shell-editor-overlay.patch"
   (cd "$E2E4_EVIDENCE" && sha256sum shell-editor-overlay.patch > shell-editor-overlay.sha256)
 fi

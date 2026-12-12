@@ -12,6 +12,7 @@ export const limits = Object.freeze({
 const extension = /\.kicad_(pcb|sch|pro|dru|mod|sym|wks)$/i;
 const reserved = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 export type FileInput = { path: string; bytes: Buffer };
+export const trustedStepModelPath = /^models\/[A-Za-z0-9][A-Za-z0-9._-]{0,112}\.step$/;
 
 export function validatePath(path: unknown, directory = false): string {
   if (typeof path !== 'string' || !path || path.length > 200) throw new HttpError(400, 'invalid_archive_path');
@@ -24,13 +25,13 @@ export function validatePath(path: unknown, directory = false): string {
   return path;
 }
 
-export function validateFiles(input: readonly FileInput[]): FileInput[] {
+export function validateFiles(input: readonly FileInput[], trustedModelPaths?: ReadonlySet<string>): FileInput[] {
   if (input.length === 0 || input.length > limits.files) throw new HttpError(413, 'invalid_file_count');
   const files: FileInput[] = [];
   const paths = new Set<string>();
   let total = 0;
   for (const file of input) {
-    const path = validatePath(file.path);
+    const path = validatePath(file.path, trustedStepModelPath.test(file.path) && trustedModelPaths?.has(file.path));
     const folded = path.toLowerCase();
     if (paths.has(folded)) throw new HttpError(400, 'duplicate_archive_path');
     paths.add(folded);

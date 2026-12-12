@@ -132,13 +132,17 @@ export async function makeShellService({ pool, store, jwtSecret, upstreamDir, sc
           const input = unpack(submit, await readJson(req, 4096));
           if ((input.kind === 'visual_diff') !== !!input.snapshot_b_id) throw new HttpError(400, 'invalid_diff_pair');
           if (input.kind !== 'spice' && input.spice_analysis) throw new HttpError(400, 'invalid_spice_analysis');
-          await service.getSnapshot(projectId, input.snapshot_id);
+          const snapshot = await service.getSnapshot(projectId, input.snapshot_id);
           if (input.snapshot_b_id) await service.getSnapshot(projectId, input.snapshot_b_id);
           if (verifying) throw new HttpError(409, 'worker_busy');
           verifying = true;
           try {
+            const board = snapshot.manifest.find(file => file.path.endsWith('.kicad_pcb'))?.path;
+            const schematic = board?.replace(/\.kicad_pcb$/, '.kicad_sch');
             const result = await worker.run({ kind: input.kind, requestedBy: principal.userId,
-              snapshotId: input.snapshot_id, snapshotBId: input.snapshot_b_id, spiceAnalysis: input.spice_analysis });
+              snapshotId: input.snapshot_id, snapshotBId: input.snapshot_b_id, spiceAnalysis: input.spice_analysis,
+              ...(['erc','spice'].includes(input.kind) && snapshot.manifest.some(file => file.path === schematic)
+                ? {schematicPath: schematic} : {}) });
             json(res, 201, { job: result });
           } finally {
             verifying = false;

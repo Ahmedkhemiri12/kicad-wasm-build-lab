@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Add an optional, same-origin editor bridge. Shell UI and styles live outside PCBJam."""
 from pathlib import Path
+import os
 import sys
 
 file = Path(sys.argv[1]) / "web/standalone/src/components/WasmTool.tsx"
@@ -12,7 +13,11 @@ comments = '          (tool === "pcbnew" || tool === "eeschema") && !collabOptOu
 local_comments = '    const startComments = (doc: import("yjs").Doc | undefined, docPath: string) => {\n'
 sidecar_rooms = '        if (!readOnly && !collabOptOut && yjsProviderConfig().kind !== "none") {'
 cross_probe = '        const crossProbe = isProbeTool(tool)\n'
-for anchor in [clear, expose, cross_app, comments, local_comments, sidecar_rooms, cross_probe]:
+anchors = [clear, expose, cross_app, comments, local_comments, sidecar_rooms]
+shell_probe = os.environ.get("E5_SHELL_CROSS_PROBE") == "1"
+if not shell_probe:
+    anchors.append(cross_probe)
+for anchor in anchors:
     if source.count(anchor) != 1:
         raise RuntimeError(f"Unexpected pinned editor context at {anchor!r}")
 source = source.replace(clear, '''      if (!awareness) {
@@ -27,8 +32,9 @@ source = source.replace(local_comments, local_comments +
     '      if (import.meta.env.VITE_ELECTRONICS_SHELL === "1") return;\n')
 source = source.replace(sidecar_rooms, sidecar_rooms.replace(
     '!readOnly', 'import.meta.env.VITE_ELECTRONICS_SHELL !== "1" && !readOnly'))
-source = source.replace(cross_probe, cross_probe.replace(
-    'isProbeTool(tool)', 'import.meta.env.VITE_ELECTRONICS_SHELL !== "1" && isProbeTool(tool)'))
+if not shell_probe:
+    source = source.replace(cross_probe, cross_probe.replace(
+        'isProbeTool(tool)', 'import.meta.env.VITE_ELECTRONICS_SHELL !== "1" && isProbeTool(tool)'))
 source = source.replace(expose, expose + '''      if (import.meta.env.VITE_ELECTRONICS_SHELL === "1") {
         Object.assign(win, {
           __electronicsShell: {

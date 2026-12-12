@@ -9,6 +9,9 @@ CREATE TABLE IF NOT EXISTS electronics_projects (
   created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
+ALTER TABLE electronics_projects ADD COLUMN IF NOT EXISTS design_review_status text
+  CHECK (design_review_status = 'pending_ee_review');
+
 CREATE TABLE IF NOT EXISTS electronics_project_members (
   project_id uuid NOT NULL REFERENCES electronics_projects(id),
   user_id text NOT NULL,

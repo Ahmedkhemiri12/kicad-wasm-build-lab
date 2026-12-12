@@ -1,0 +1,102 @@
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index 44e07f6f135e791fe45cff355312bca8cea64b1a..72d6d4b7b85fb6477c395bf41653d219fa0dc85c 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -190,6 +190,7 @@ import {
+ import {
+   crossProbeChannelName,
+   installCrossProbe,
++  installShellCrossProbe,
+   isProbeTool,
+ } from "@/components/wasm-tool/cross-probe";
+ import { markDeliberateNavigation } from "@/components/wasm-tool/quit-hook";
+@@ -1664,7 +1665,15 @@ export function WasmTool({
+         // Cross-tab cross-probing (cross-probe 0001): join the user's
+         // project channel now (as "loading", so a sender never opens a second
+         // tab for us); probes are accepted once the open below settles.
+-        const crossProbe = isProbeTool(tool)
++        const crossProbe = import.meta.env.VITE_ELECTRONICS_SHELL === "1" && isProbeTool(tool)
++          ? installShellCrossProbe(win, {
++              tool,
++              projectId,
++              userId: sessionIdentity()?.slug ?? null,
++              signal: presyncAbort.signal,
++              exec: (command) => win.Module?.kicadCrossProbeExec?.(command, true) ?? false,
++            })
++          : isProbeTool(tool)
+           ? installCrossProbe(win, {
+               tool,
+               channelName: crossProbeChannelName({
+diff --git a/web/standalone/src/components/wasm-tool/cross-probe.ts b/web/standalone/src/components/wasm-tool/cross-probe.ts
+index 18b84855b31ff58a304e1082cdccf0b2ad81e398..d7fb12e0eaa2a09a0229f820e4a13276ef16eed0 100644
+--- a/web/standalone/src/components/wasm-tool/cross-probe.ts
++++ b/web/standalone/src/components/wasm-tool/cross-probe.ts
+@@ -349,3 +349,68 @@ export function installCrossProbe(
+     },
+   };
+ }
++
++const shellProbeChannel = "fabric-electronics/cross-probe/v1";
++const shellProbeInstance = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
++
++function isShellSelection(command: unknown): command is string {
++  return typeof command === "string" && command.length <= 960 &&
++    /^\$SELECT: [01],[FSP][^,\p{Cc}]+(?:,[FSP][^,\p{Cc}]+)*$/u.test(command) &&
++    new TextEncoder().encode(command).length <= 960;
++}
++
++/**
++ * Same-user selection handoff for the embedding workspace. Accept only the
++ * current parent and editor instance. The native selection parser never sees
++ * unrelated commands such as $CONFIG, $DRC or $ERC.
++ */
++export function installShellCrossProbe(win: ToolWindow, opts: {
++  tool: ProbeTool;
++  projectId: string;
++  userId: string | null;
++  signal: AbortSignal;
++  exec: (command: string) => boolean | Promise<boolean>;
++}): { markReady(): void } | undefined {
++  const instance = new URL(win.location.href).searchParams.get("shellProbe");
++  if (!instance || !shellProbeInstance.test(instance) || !opts.userId ||
++      win.parent === win || opts.signal.aborted) return;
++
++  const origin = win.location.origin;
++  const parent = win.parent;
++  const address = { channel: shellProbeChannel, instance, userId: opts.userId, projectId: opts.projectId, tool: opts.tool };
++  const counterpart = opts.tool === "eeschema" ? "pcbnew" : "eeschema";
++  let ready = false;
++  let applying = false;
++
++  const receive = (event: MessageEvent) => {
++    if (!ready || applying || event.origin !== origin || event.source !== parent) return;
++    const value = event.data;
++    if (!value || typeof value !== "object" || value.type !== "deliver" || value.channel !== shellProbeChannel ||
++        value.instance !== instance || value.userId !== opts.userId || value.projectId !== opts.projectId ||
++        value.tool !== opts.tool || !isShellSelection(value.command)) return;
++    applying = true;
++    void Promise.resolve().then(() => opts.exec(value.command))
++      .catch((error: unknown) => console.warn("KiCad cross-probe selection failed", error))
++      .finally(() => { applying = false; });
++  };
++  const send = (to: string, command: string, explicit: boolean) => {
++    if (!ready || applying || to !== counterpart || !isShellSelection(command)) return false;
++    parent.postMessage({ ...address, type: "selection", to, command, explicit: explicit === true }, origin);
++    return true;
++  };
++  win.kicadCrossProbeSend = send;
++  win.addEventListener("message", receive);
++  opts.signal.addEventListener("abort", () => {
++    ready = false;
++    win.removeEventListener("message", receive);
++    if (win.kicadCrossProbeSend === send) delete win.kicadCrossProbeSend;
++  }, { once: true });
++
++  return {
++    markReady() {
++      if (ready || opts.signal.aborted) return;
++      ready = true;
++      parent.postMessage({ ...address, type: "ready" }, origin);
++    },
++  };
++}
