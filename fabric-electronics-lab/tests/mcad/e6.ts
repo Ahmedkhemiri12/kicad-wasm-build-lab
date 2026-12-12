@@ -9,6 +9,7 @@ import { Pool } from 'pg';
 import { FileObjectStore, migrate, ProjectService, requireProject, withProjectLock } from '../../src/control/index.js';
 import type { FileInput, Principal, Snapshot } from '../../src/control/index.js';
 import { enclosureSchema } from '../../src/mcad/clearance.js';
+import type { ClearanceReport } from '../../src/mcad/clearance.js';
 import { MechanicalReview, migrateMechanicalReview } from '../../src/mcad/review.js';
 import { hashBytes } from '../../src/worker/formats.js';
 import { snapshotToolchain, VerificationWorker } from '../../src/worker/worker.js';
@@ -28,6 +29,10 @@ const tallModel = 'models/e6-controlled-15mm-capacitor.step';
 const tallCapacitor = {
   mpn: 'ELXZ630ELL101MH15D', supplierSku: '565-2030-ND', nominalDiameterMm: 8, nominalBodyHeightMm: 15,
   source: 'https://www.chemi-con.co.jp/en/products/detail-condenser.php?part_number=ELXZ630ELL101MH15D',
+};
+const shortCapacitor = {
+  mpn: 'RPF0609470M063K', seatedMaximumMm: 10,
+  source: 'https://www.digikey.com/en/products/detail/kyocera-avx/RPF0609470M063K/20096545',
 };
 const outcome: { status: string; error?: string; evidence: Record<string, unknown> } = { status: 'FAIL', evidence: {} };
 const evidence = resolve(E5_E6_EVIDENCE);
@@ -77,6 +82,17 @@ function replaceModel(board: string, reference: string, path: string) {
 function replaceBoard(inputs: readonly FileInput[], source: string): FileInput[] {
   assert(inputs.some(file => file.path === boardPath));
   return inputs.map(file => file.path === boardPath ? { path: boardPath, bytes: Buffer.from(source) } : file);
+}
+
+function capacitorEnvelope(clearance: ClearanceReport, lidZMm: number) {
+  const part = clearance.kernel.components.find(component => component.reference === 'C1');
+  const height = clearance.heights.find(component => component.reference === 'C1');
+  assert(part && height, 'The low profile C1 requires an actual signed STEP body');
+  assert(height.seatedHeightMm <= shortCapacitor.seatedMaximumMm);
+  const worstCaseZMm = Math.max(...part.modelOriginsZMm) + shortCapacitor.seatedMaximumMm;
+  assert(worstCaseZMm <= lidZMm, 'The sourced C1 maximum installed height must fit beneath the 12.0 mm lid');
+  return { ...shortCapacitor, measuredSeatedHeightMm: height.seatedHeightMm,
+    worstCaseZMm, remainingClearanceMm: Number((lidZMm - worstCaseZMm).toFixed(6)) };
 }
 
 const scratch = await mkdtemp(join(tmpdir(), 'fabric-e6-qualification-'));
@@ -154,8 +170,10 @@ try {
   assert(first.check.result.usb.measurements && first.check.result.usb.measurements.gaugeOpeningIntersectionMm3 > 0);
   assert.equal(first.check.result.heightViolations.length, 0);
   assert.deepEqual(first.check.result.diagnostics.missing_3d_models, []);
+  const firstEnvelope = capacitorEnvelope(first.check.result, parsedFixture.lidZMm);
   const accepted1 = await review.decide(reviewer, project.id, first.proposed.reviewId, 'accepted', 'Rev 1 verified');
-  outcome.evidence.rev1 = { manifestSha256: rev1.manifestSha256, review: accepted1, clearance: first.check.result };
+  outcome.evidence.rev1 = { manifestSha256: rev1.manifestSha256, review: accepted1,
+    clearance: first.check.result, capacitorEnvelope: firstEnvelope };
 
   const generated = join(scratch, 'radial-15mm.step');
   const generator = spawnSync(join(E6_OCP_VENV, 'bin', 'python'), ['-I',
@@ -214,10 +232,10 @@ try {
   assert(correction.changedModels.some(part => part.reference === 'C1'));
   assert.deepEqual(third.check.result.violations, []);
   assert.equal(third.check.result.usb.alongEdgeOffsetMm, 0);
-  const corrected = third.check.result.heights.find(item => item.reference === 'C1');
-  assert(corrected && corrected.seatedHeightMm <= 10.0, 'Corrected C1 must be no more than 10.0 mm above the board');
+  const corrected = capacitorEnvelope(third.check.result, parsedFixture.lidZMm);
   const accepted3 = await review.decide(reviewer, project.id, third.proposed.reviewId, 'accepted', 'USB-C aligned and lower capacitor');
-  outcome.evidence.rev3 = { manifestSha256: rev3.manifestSha256, review: accepted3, clearance: third.check.result };
+  outcome.evidence.rev3 = { manifestSha256: rev3.manifestSha256, review: accepted3,
+    clearance: third.check.result, capacitorEnvelope: corrected };
 
   const negative = await createSnapshot(rev3, replaceBoard(original, replaceModel(board, 'C1', negativeModel)));
   const missing = await qualify(negative, 'missing-model');
@@ -260,6 +278,7 @@ try {
       'Rev 1 was accepted. Four M3 standoffs were concentric within 0.01 mm, the west USB-C passed the cutout check, and there were zero height violations and missing models.',
       'Rev 2 shifted J1 +2.0 mm and inserted an independently authored 8 × 15 mm nominal body for the Chemi-Con ELXZ630ELL101MH15D inside a 12.0 mm lid. Both physical clashes were detected and the snapshot was rejected. [Manufacturer dimensions](' + tallCapacitor.source + ')',
       'Rev 3 restored alignment with a capacitor at or below 10.0 mm and was explicitly accepted. Rev 1 and the rejected Rev 2 remained intact with a hash-chained audit.',
+      'The accepted revisions verify clearance at the maximum seated height published for C1, alongside the signed STEP fit. [Supplier C1 dimensions](' + shortCapacitor.source + ')',
       'The missing C1 model was rejected with the exact reference and source path in diagnostics.missing_3d_models.',
       'The project recorded pending_ee_review after mechanical acceptance.',
       'The configured clearance gauge measures 8.4 × 2.6 mm and bounds the nominal USB-C mating shell with clearance. [USB-IF plug interface dimensions](https://www.usb.org/sites/default/files/USB%20Type-C%20Spec%20R2.0%20-%20August%202019_0.pdf#page=58)',

@@ -172,7 +172,8 @@ try {
         assert.equal(report.overlays.sheets.length,5);
         assert(report.schematic.components.modified.some((row:{before:{reference:string};after:{value:string}})=>
           row.before.reference==='R51' && row.after.value==='4.7k'));
-        assert(report.overlays.sheets.some((sheet:{added:number;removed:number})=>sheet.added+sheet.removed>0));
+        assert(report.overlays.sheets.some((sheet:{addedPixels:number;removedPixels:number})=>
+          sheet.addedPixels + sheet.removedPixels > 0));
         results.verification['exact-visual-diff'] = {outputSha256:first.outputSha256, report};
       });
     } else errors.push({check:'Revision 2 verification and replay',error:'Browser review did not produce an immutable revision'});
