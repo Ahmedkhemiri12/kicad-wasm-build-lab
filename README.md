@@ -16,7 +16,7 @@ endorsed by KiCad or PCBJam.
   post-link `wasm-opt` disabled. Generated CMake flags are recorded.
 - Toolchain: Emscripten 6.0.6 from the checksum-pinned upstream SDK archive.
 - Host: standard `ubuntu-22.04`, native build to avoid Docker image/source copies.
-- Trigger: manual only; one concurrent experiment, under GitHub's six-hour job limit.
+- Compilation trigger: manual only; one concurrent experiment, under GitHub's six-hour job limit.
 - Dependencies still include OpenCASCADE where required by the upstream build graph.
 
 This is an experiment with a smaller feature profile, not a measured guarantee
@@ -37,8 +37,26 @@ Completed dependencies and the compact output/evidence bundle use bounded
 repository caches. The first experiment does not upload Actions artifacts or use
 paid runners. It leaves the repository's standard cache size limit unchanged.
 The exact result cache key appears in the job summary. Caches are temporary and
-can be evicted; they are not a permanent release archive. A later workflow can
-restore the exact result for browser qualification and export.
+can be evicted; they are not a permanent release archive.
+
+## Automatic browser check
+
+After a successful manual build on this repository's `main` branch,
+**Editor browser runtime smoke** automatically restores that exact output cache.
+It can also be started manually with the complete result cache key.
+
+The check uses the compiled editor in Chromium and Firefox, serving the upstream
+test harness locally. It opens a small PCB and a schematic, moves an identified
+item through the native commit helpers, saves each file through the native writer,
+then reopens the saved file in a fresh browser context and checks the position.
+Screenshots, native files, browser errors and attempted network requests are
+recorded. The actual About dialog is used to attempt a compiled-version observation.
+
+Each browser and local server run inside a process network namespace with only
+loopback, with HTTP/WebSocket request checks installed before navigation.
+This verifies the editor test harness; it does not qualify the complete standalone
+studio, cross-device collaboration, simulation, or desktop KiCad interchange.
+The browser workflow saves bounded receipts in its own result cache.
 
 The mandatory editor inventory is `kicad_editor.js`, `kicad_editor.wasm`, `wx.js`,
 `wx-dom.js`, and `images.tar.gz`. Any emitted runtime sidecars are preserved.

@@ -1,0 +1,216 @@
+name: Editor browser runtime smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      result_cache_key:
+        description: Exact editor-result-v1 cache key from a completed build summary
+        required: true
+        type: string
+  workflow_run:
+    workflows: ['Editor WASM feasibility']
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: editor-browser-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    if: >-
+      ${{ github.event.repository.private == false &&
+          github.event.repository.full_name == github.repository &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'workflow_run' &&
+            github.event.workflow_run.conclusion == 'success' &&
+            github.event.workflow_run.event == 'workflow_dispatch' &&
+            github.event.workflow_run.head_repository.full_name == github.repository &&
+            github.event.workflow_run.head_branch == 'main')) }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 85
+    env:
+      SOURCE_DIR: ${{ github.workspace }}/upstream
+      ARTIFACTS_DIR: ${{ github.workspace }}/artifacts/editor
+      BUILD_EVIDENCE_DIR: ${{ github.workspace }}/evidence
+      SMOKE_EVIDENCE_DIR: ${{ github.workspace }}/smoke-evidence
+      RESULT_CACHE_KEY: ${{ github.event_name == 'workflow_run' && format('editor-result-v1-{0}-{1}-{2}', github.event.workflow_run.id, github.event.workflow_run.run_attempt, github.event.workflow_run.head_sha) || inputs.result_cache_key }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out this smoke harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Validate the requested build cache identifier
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          key = os.environ['RESULT_CACHE_KEY']
+          match = re.fullmatch(r'editor-result-v1-([0-9]+)-([0-9]+)-([0-9a-f]{40})', key)
+          if not match:
+              raise SystemExit('Supply the complete editor-result-v1 cache key printed by the build workflow.')
+          evidence = Path(os.environ['SMOKE_EVIDENCE_DIR'])
+          evidence.mkdir(parents=True, exist_ok=True)
+          (evidence / 'requested-build.json').write_text(json.dumps({
+              'cache_key': key, 'run_id': match[1], 'run_attempt': match[2],
+              'build_harness_commit': match[3], 'smoke_harness_commit': os.environ['GITHUB_SHA'],
+              'smoke_trigger': os.environ['GITHUB_EVENT_NAME']
+          }, indent=2) + '\n')
+          PY
+
+      - name: Restore the exact build outputs and receipts
+        id: build-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            artifacts/editor
+            evidence
+          key: ${{ env.RESULT_CACHE_KEY }}
+          fail-on-cache-miss: true
+
+      - name: Verify the build identity and actual editor bytes
+        id: verify
+        env:
+          EXACT_CACHE_HIT: ${{ steps.build-cache.outputs.cache-hit }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          if os.environ['EXACT_CACHE_HIT'] != 'true':
+              raise SystemExit('The requested exact build cache was not restored.')
+          smoke = Path(os.environ['SMOKE_EVIDENCE_DIR'])
+          requested = json.loads((smoke / 'requested-build.json').read_text())
+          evidence = Path(os.environ['BUILD_EVIDENCE_DIR'])
+          inventory = json.loads((evidence / 'editor-artifacts.json').read_text())
+          provenance = json.loads((evidence / 'provenance-after.json').read_text())
+          command = json.loads((evidence / 'editor/build-command.json').read_text())
+          pin = 'ad61129194b6ab81250d13692797ca4657729373'
+          if inventory['inventory_status'] != 'PASS' or inventory['upstream_commit'] != pin:
+              raise SystemExit('The cache does not contain a passing editor inventory at the required source pin.')
+          if command['exit_code'] != 0 or command['last_stage'] != 'editor-compile-complete':
+              raise SystemExit('The recorded editor compilation did not complete successfully.')
+          context = provenance['context']
+          expected = {'GITHUB_RUN_ID': requested['run_id'], 'GITHUB_RUN_ATTEMPT': requested['run_attempt'],
+                      'GITHUB_SHA': requested['build_harness_commit'], 'GITHUB_REPOSITORY': os.environ['GITHUB_REPOSITORY']}
+          if any(context.get(k) != v for k, v in expected.items()):
+              raise SystemExit('Build provenance does not match the requested cache and repository.')
+          if provenance['source']['commit'].get('stdout') != pin:
+              raise SystemExit('Build provenance has a different upstream source commit.')
+          root = Path(os.environ['ARTIFACTS_DIR'])
+          required = {'kicad_editor.js', 'kicad_editor.wasm', 'wx.js', 'wx-dom.js', 'images.tar.gz'}
+          observed = set()
+          for item in inventory['files']:
+              name = item['name']
+              if Path(name).name != name or name in ('.', '..'):
+                  raise SystemExit('Invalid artifact filename in the build receipt.')
+              path = root / name
+              if path.is_symlink() or not path.is_file() or path.stat().st_size != item['bytes']:
+                  raise SystemExit(f'Artifact is missing or has the wrong size: {name}')
+              digest = hashlib.sha256()
+              with path.open('rb') as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+                      digest.update(chunk)
+              if digest.hexdigest() != item['sha256']:
+                  raise SystemExit(f'Artifact hash mismatch: {name}')
+              observed.add(name)
+          if not required.issubset(observed):
+              raise SystemExit('Required editor files are absent from the receipt.')
+          (smoke / 'verified-build.json').write_text(json.dumps({
+              'cache_key': requested['cache_key'], 'upstream_commit': pin,
+              'build_harness_commit': requested['build_harness_commit'],
+              'verified_files': inventory['files'], 'runtime_tested': False
+          }, indent=2) + '\n')
+          print(f'Verified {len(observed)} editor files from the exact successful build cache.')
+          PY
+
+      - name: Acquire the matching public source and test fixtures
+        timeout-minutes: 20
+        run: bash scripts/acquire-source.sh "$SOURCE_DIR" "$SMOKE_EVIDENCE_DIR/source"
+
+      - name: Use Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Install the pinned test dependencies and browsers
+        id: install
+        timeout-minutes: 20
+        run: |
+          npm ci --prefix "$SOURCE_DIR/tests"
+          cd "$SOURCE_DIR/tests"
+          npx --no-install playwright install --with-deps chromium firefox
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libgl1-mesa-dri libglx-mesa0
+          node --version > "$SMOKE_EVIDENCE_DIR/node-version.txt"
+          npx --no-install playwright --version > "$SMOKE_EVIDENCE_DIR/playwright-version.txt"
+
+      - name: Exercise the editor in Chromium with external browser requests blocked
+        id: chromium
+        timeout-minutes: 15
+        run: |
+          sudo unshare --net -- bash -c '
+            ip link set lo up
+            exec runuser -u "$1" -- env SMOKE_NETWORK_ISOLATED=1 BUILD_EVIDENCE_DIR="$2" \
+              xvfb-run -a "$3" "$4" "$5" "$6" "$7" "$8"
+          ' bash "$(id -un)" "$BUILD_EVIDENCE_DIR" "$(command -v node)" \
+            "$GITHUB_WORKSPACE/scripts/smoke-editor.mjs" "$SOURCE_DIR" "$ARTIFACTS_DIR" \
+            "$SMOKE_EVIDENCE_DIR/chromium" chromium
+
+      - name: Exercise the editor in Firefox with external browser requests blocked
+        id: firefox
+        if: always() && steps.verify.outcome == 'success' && steps.install.outcome == 'success'
+        timeout-minutes: 15
+        run: |
+          sudo unshare --net -- bash -c '
+            ip link set lo up
+            exec runuser -u "$1" -- env SMOKE_NETWORK_ISOLATED=1 BUILD_EVIDENCE_DIR="$2" \
+              xvfb-run -a "$3" "$4" "$5" "$6" "$7" "$8"
+          ' bash "$(id -un)" "$BUILD_EVIDENCE_DIR" "$(command -v node)" \
+            "$GITHUB_WORKSPACE/scripts/smoke-editor.mjs" "$SOURCE_DIR" "$ARTIFACTS_DIR" \
+            "$SMOKE_EVIDENCE_DIR/firefox" firefox
+
+      - name: Bound the smoke receipts and publish the summary
+        id: results
+        if: always()
+        env:
+          CHROMIUM_OUTCOME: ${{ steps.chromium.outcome }}
+          FIREFOX_OUTCOME: ${{ steps.firefox.outcome }}
+          SMOKE_CACHE_KEY: editor-smoke-v1-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root = Path(os.environ['SMOKE_EVIDENCE_DIR'])
+          size = sum(p.stat().st_size for p in root.rglob('*')
+                     if p.is_file() and not p.is_symlink()) if root.exists() else 0
+          allowed = root.is_dir() and size <= 1024**3
+          key = os.environ['SMOKE_CACHE_KEY']
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f"allowed={'true' if allowed else 'false'}\nkey={key}\n")
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+              out.write('## Editor browser runtime smoke\n\n')
+              out.write(f"- Input build cache: `{os.environ['RESULT_CACHE_KEY']}`.\n")
+              out.write(f"- Chromium step: **{os.environ['CHROMIUM_OUTCOME']}**.\n")
+              out.write(f"- Firefox step: **{os.environ['FIREFOX_OUTCOME']}**.\n")
+              out.write('- Scope: local test harness using the exact compiled editor, in a process network namespace with only loopback, plus browser request guards. This is not full studio or native-desktop round-trip qualification.\n')
+              out.write(f'- Receipt bytes: **{size}**; result cache eligible: **{allowed}**. Inspect the cache save step for its actual outcome.\n')
+              out.write(f'- Exact smoke receipt recovery key: `{key}`; restore path: `smoke-evidence`.\n')
+              out.write('- No account artifact upload or paid runner is used.\n')
+          print(f'Smoke receipt cache: {size} bytes; save allowed: {allowed}; key: {key}')
+          PY
+
+      - name: Preserve bounded smoke receipts in the repository cache
+        if: always() && steps.results.outputs.allowed == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: smoke-evidence
+          key: ${{ steps.results.outputs.key }}
